@@ -78,6 +78,13 @@ class TradingEngine:
         self.events: List[dict] = []  # recent activity log for the dashboard
         self.trades: List[dict] = storage.load_trades()  # closed-trade ledger (newest first)
 
+        # Restore today's risk state, so a restart, redeploy or Kite reconnect
+        # can't reset the daily loss counter or lift a tripped kill-switch.
+        rs = storage.load_risk_state()
+        if rs.get("date") == self._ist_date():
+            self.realised_pnl = float(rs.get("realised_pnl") or 0.0)
+            self.killed = bool(rs.get("killed"))
+
         # Does the broker rest SL/target on the exchange? (live Kite = yes)
         self.native_exits = bool(getattr(broker, "supports_native_exits", False))
 
@@ -98,6 +105,34 @@ class TradingEngine:
         # Equity-curve sampler (records total P&L over time for the chart).
         self._sampler_stop = threading.Event()
         threading.Thread(target=self._equity_loop, daemon=True).start()
+
+    @staticmethod
+    def _ist_date() -> str:
+        return hours.now_ist().date().isoformat()
+
+    def _persist_risk(self) -> None:
+        try:
+            storage.save_risk_state({"date": self._ist_date(),
+                                     "realised_pnl": self.realised_pnl,
+                                     "killed": self.killed})
+        except Exception:  # noqa: BLE001
+            log.exception("could not save risk state")
+
+    def adopt_runtime_state(self, old: "TradingEngine", was_running: bool) -> None:
+        """Carry the in-memory session over from the engine this one replaces
+        (same-process Kite reconnect): running flag, activity log and chart
+        history. Risk state is restored from disk in __init__ already."""
+        with self._lock, old._lock:
+            self.events = list(old.events)
+            self._equity = old._equity
+            self._marks = old._marks
+            self._strat_pnl_hist = old._strat_pnl_hist
+            self._strat_leg_hist = old._strat_leg_hist
+            if old.live_instruments == self.live_instruments:   # same token space
+                self._price_hist = old._price_hist
+            if was_running and not self.killed:
+                self.running = True
+                self._log_event("START", "Engine kept running across Kite reconnect.")
 
     def shutdown(self) -> None:
         """Stop this engine's threads and price feed so a fresh engine can
@@ -353,6 +388,7 @@ class TradingEngine:
         st.pnl = round(realised, 2)
         st.touch()
         self.realised_pnl = round(self.realised_pnl + st.pnl, 2)
+        self._persist_risk()
         self._add_mark(st.id, "EXIT", st.pnl, reason)
         charges = self._basket_charges(st)
         self._record_trade({
@@ -388,6 +424,7 @@ class TradingEngine:
         with self._lock:
             self.running = False
             self.killed = True
+            self._persist_risk()
             for s in self._setups.values():
                 if s.status == Status.PENDING.value:
                     s.status = Status.CANCELLED.value
@@ -408,6 +445,7 @@ class TradingEngine:
 
     def reset_kill(self) -> None:
         self.killed = False
+        self._persist_risk()
         self._log_event("INFO", "Kill-switch reset. Engine is paused; press Start to resume.")
 
     def close_setup_now(self, setup_id: str) -> tuple[bool, str]:
@@ -660,6 +698,7 @@ class TradingEngine:
         s.pnl = round(pnl, 2)
         s.touch()
         self.realised_pnl = round(self.realised_pnl + s.pnl, 2)
+        self._persist_risk()
         self._add_mark(s.id, "EXIT", s.exit_price, reason)
         ch = self._setup_charges(s)
         self._record_trade({
@@ -725,6 +764,7 @@ class TradingEngine:
         s.pnl = round(pnl, 2)
         s.touch()
         self.realised_pnl = round(self.realised_pnl + s.pnl, 2)
+        self._persist_risk()
         self._add_mark(s.id, "EXIT", s.exit_price, reason)
         ch = self._setup_charges(s)
         self._record_trade({

@@ -78,6 +78,28 @@ def load_trades() -> List[dict]:
         return []
 
 
+_RISK_FILE = os.path.abspath(os.path.join(_DATA_DIR, "risk_state.json"))
+
+
+def load_risk_state() -> dict:
+    """Today's risk state {date, realised_pnl, killed}; {} if none/corrupt."""
+    try:
+        with open(_RISK_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_risk_state(state: dict) -> None:
+    _ensure_dir()
+    with _lock:
+        tmp = _RISK_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, _RISK_FILE)
+
+
 def save_trades(trades: List[dict]) -> None:
     _ensure_dir()
     with _lock:
