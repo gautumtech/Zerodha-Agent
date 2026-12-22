@@ -22,7 +22,7 @@ from .config import SETTINGS
 from .engine.engine import TradingEngine
 from .engine.models import EXCHANGES, ORDER_TYPES, PRODUCTS, Setup
 from .engine.strategies import (STRATEGY_KINDS, Strategy, build_calendar_straddle,
-                                build_short_straddle)
+                                build_short_straddle, build_stock_basket)
 from .market.instruments import InstrumentResolver
 from .market.ticker import KiteLiveTicker, SimulatedTicker
 
@@ -502,7 +502,7 @@ async def api_margin(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "message": "Pick the contracts first."})
     if KITE_AUTH is None:
         return JSONResponse({"ok": False, "message": "Log in to Kite to see the margin needed."})
-    orders = [dict(exchange=exch, tradingsymbol=str(l["symbol"]).upper(),
+    orders = [dict(exchange=str(l.get("exchange") or exch).upper(), tradingsymbol=str(l["symbol"]).upper(),
                    transaction_type="BUY" if str(l.get("action")).upper() == "BUY" else "SELL",
                    quantity=int(l["qty"]), product=product) for l in legs]
     try:
@@ -644,6 +644,15 @@ async def api_add_strategy(request: Request) -> JSONResponse:
         strat = build_calendar_straddle(body)
     elif kind == "short_straddle":
         strat = build_short_straddle(body)
+    elif kind == "stock_basket":
+        strat = build_stock_basket(body)
+        if not strat.legs:
+            return JSONResponse({"ok": False, "message": "Add at least one stock to the basket."}, status_code=400)
+        if any(l.lots <= 0 for l in strat.legs):
+            return JSONResponse({"ok": False, "message": "Every stock needs a quantity of at least 1."}, status_code=400)
+        if not (strat.target_profit or strat.max_loss or strat.square_off_time or strat.square_off_date):
+            return JSONResponse({"ok": False, "message": "Set at least one way to exit: a take profit, "
+                                 "a stop loss or a square-off time."}, status_code=400)
     else:
         strat = Strategy.from_dict(body)
     ok, msg = ENGINE.add_strategy(strat)

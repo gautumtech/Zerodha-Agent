@@ -40,7 +40,7 @@ class StrategyStatus(str, Enum):
     ERROR = "ERROR"
 
 
-STRATEGY_KINDS = ["calendar_straddle", "short_straddle", "custom"]
+STRATEGY_KINDS = ["calendar_straddle", "short_straddle", "stock_basket", "custom"]
 
 
 @dataclass
@@ -181,6 +181,12 @@ class Strategy:
             return "A calendar straddle needs four legs."
         if len(self.legs) != 2 and self.kind == "short_straddle":
             return "A short straddle needs two legs (CE + PE)."
+        if self.kind == "stock_basket":
+            syms = [(l.exchange, l.tradingsymbol) for l in self.legs]
+            if len(set(syms)) != len(syms):
+                return "Each stock can appear only once in a basket."
+            if len(self.legs) > 20:
+                return "A basket can hold at most 20 stocks."
         for i, l in enumerate(self.legs, 1):
             if not l.tradingsymbol:
                 return f"Leg {i}: trading symbol is required."
@@ -262,6 +268,42 @@ def build_short_straddle(params: dict) -> Strategy:
         underlying=params.get("underlying", "NIFTY"),
         order_type=params.get("order_type", "MARKET"),
         legs=[leg("near_call", "call (sell)"), leg("near_put", "put (sell)")],
+        target_profit=float(params.get("target_profit", 0) or 0),
+        max_loss=float(params.get("max_loss", 0) or 0),
+        square_off_date=params.get("square_off_date", "") or "",
+        entry_time=(params.get("entry_time", "") or "").strip(),
+        square_off_time=(params.get("square_off_time", "") or "").strip(),
+    )
+
+
+def build_stock_basket(params: dict) -> Strategy:
+    """A basket of stocks traded together as one strategy.
+
+    params["stocks"] = [{"exchange", "symbol", "side": "BUY"|"SELL", "qty"}].
+    Every stock has its own side and quantity; the basket shares one product
+    (MIS intraday / CNC delivery) and one set of rules: entry time, square-off
+    time, and take-profit / stop-loss on the COMBINED P&L of all its stocks.
+    """
+    product = params.get("product", "MIS")
+    legs = []
+    for st in params.get("stocks") or []:
+        sym = str(st.get("symbol", "")).upper().strip()
+        if not sym:
+            continue
+        side = LegAction.SELL.value if str(st.get("side", "BUY")).upper() == "SELL" else LegAction.BUY.value
+        try:
+            qty = int(float(st.get("qty") or 0))
+        except (TypeError, ValueError):
+            qty = 0
+        legs.append(Leg(tradingsymbol=sym, exchange=str(st.get("exchange", "NSE")).upper(),
+                        action=side, lots=qty, lot_size=1, product=product,
+                        role=f"{sym} ({'buy' if side == LegAction.BUY.value else 'sell'})"))
+    return Strategy(
+        name=(params.get("name") or "").strip() or f"Basket of {len(legs)} stocks",
+        kind="stock_basket",
+        underlying=", ".join(l.tradingsymbol for l in legs[:4]) + ("…" if len(legs) > 4 else ""),
+        order_type="MARKET",
+        legs=legs,
         target_profit=float(params.get("target_profit", 0) or 0),
         max_loss=float(params.get("max_loss", 0) or 0),
         square_off_date=params.get("square_off_date", "") or "",

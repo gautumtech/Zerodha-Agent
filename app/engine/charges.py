@@ -124,7 +124,7 @@ def estimate(fills: List[dict], segment: str = "option", exchange: str = "NFO") 
     }
 
 
-def strategy_roundtrip(legs: List[dict], exchange: str = "NFO") -> dict:
+def strategy_roundtrip(legs: List[dict], exchange: str = "NFO", segment: str = "") -> dict:
     """Charges for a whole basket round trip.
 
     legs: [{"action": "BUY"|"SELL", "entry_value": px*qty, "exit_value": px*qty}]
@@ -138,5 +138,5 @@ def strategy_roundtrip(legs: List[dict], exchange: str = "NFO") -> dict:
             fills.append({"side": act, "value": l["entry_value"]})
         if l.get("exit_value"):
             fills.append({"side": rev, "value": l["exit_value"]})
-    seg = "currency_option" if (exchange or "").upper() in ("CDS", "BCD") else "option"
+    seg = segment or ("currency_option" if (exchange or "").upper() in ("CDS", "BCD") else "option")
     return estimate(fills, segment=seg, exchange=exchange)

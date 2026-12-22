@@ -354,6 +354,7 @@ function render(state) {
     : "";
 
   renderOverview(state);
+  renderBaskets(state);
 
   const rows = (state.setups || []).map((s) => {
     const enabled = s.enabled !== false;
@@ -412,11 +413,27 @@ function render(state) {
         <td class="num">${pnl}</td>
       </tr>`;
     }).join("");
-    const legs = `<table class="leg-mini"><colgroup>
+    const plTitle = "Profit or loss on this leg alone, before charges. SELL: (Entry − LTP) × Qty, BUY: (LTP − Entry) × Qty";
+    const legs = st.kind === "stock_basket"
+      ? `<table class="leg-mini"><colgroup>
+          <col style="width:12%"><col style="width:26%"><col style="width:12%"><col style="width:16%"><col style="width:16%"><col style="width:18%">
+        </colgroup><thead><tr>
+          <th>Side</th><th>Stock</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">${closed ? "Exit" : "Price"}</th><th class="num" title="${plTitle}">Profit / Loss</th>
+        </tr></thead><tbody>${(st.legs || []).map((l) => {
+          const pn = legPnl(l);
+          return `<tr>
+            <td><span class="tag ${l.action === "SELL" ? "sell" : "buy"}">${l.action}</span></td>
+            <td class="sym">${esc(l.tradingsymbol)} <span class="muted">${esc(l.exchange)}</span></td>
+            <td class="num">${l.quantity}</td>
+            <td class="num">${l.entry_price ? px(l.entry_price) : "—"}</td>
+            <td class="num">${markPx(l) ? px(markPx(l)) : "…"}</td>
+            <td class="num">${pn == null ? `<span class="muted">—</span>` : `<span class="${pnlClass(pn)}">${money(pn)}</span>`}</td></tr>`;
+        }).join("")}</tbody></table>`
+      : `<table class="leg-mini"><colgroup>
         <col style="width:9%"><col style="width:14%"><col style="width:15%"><col style="width:11%">
         <col style="width:8%"><col style="width:7%"><col style="width:11%"><col style="width:11%"><col style="width:14%">
       </colgroup><thead><tr>
-        <th>Side</th><th>Name</th><th>Expiry</th><th class="num">Strike</th><th class="ctr">Type</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">${closed ? "Exit" : "LTP"}</th><th class="num" title="Profit or loss on this leg alone, before charges. SELL: (Entry − LTP) × Qty · BUY: (LTP − Entry) × Qty">Profit / Loss</th>
+        <th>Side</th><th>Name</th><th>Expiry</th><th class="num">Strike</th><th class="ctr">Type</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">${closed ? "Exit" : "LTP"}</th><th class="num" title="${plTitle}">Profit / Loss</th>
       </tr></thead><tbody>${legRows}</tbody></table>`;
     const exits = [];
     if (st.entry_time) exits.push(`<span class="muted">Enters at ${esc(st.entry_time)}</span>`);
@@ -469,7 +486,7 @@ function setupRules(s) {
 
 // ---- plain-language labels ----
 function kindLabel(k) {
-  return { calendar_straddle: "Calendar straddle", short_straddle: "Short straddle", custom: "Custom basket" }[k] || k;
+  return { calendar_straddle: "Calendar straddle", short_straddle: "Short straddle", stock_basket: "Stock basket", custom: "Custom basket" }[k] || k;
 }
 function statusLabel(s) {
   return { PENDING: "Waiting", ENTERED: "Open", CLOSED: "Closed", CANCELLED: "Cancelled", ERROR: "Error" }[s] || s;
@@ -1139,6 +1156,114 @@ $("#watchTradeForm").addEventListener("submit", async (e) => {
   setTimeout(() => { $("#watchTrade").open = false; }, 2500);
 });
 
+// ============================ STOCK BASKETS ============================ //
+// A basket = several watchlist stocks traded together as one strategy.
+function basketRowHTML(sel) {
+  const opts = watchRows.map((r) => {
+    const key = `${r.exchange}:${r.symbol}`;
+    return `<option value="${esc(key)}"${key === sel ? " selected" : ""}>${esc(r.symbol)} (${esc(r.exchange)})</option>`;
+  }).join("");
+  return `<tr>
+    <td><select class="b-stock" aria-label="Stock">${opts}</select></td>
+    <td><select class="b-side" aria-label="Buy or sell"><option value="BUY">Buy</option><option value="SELL">Sell (short)</option></select></td>
+    <td class="num"><input class="b-qty" type="number" min="1" step="1" value="1" aria-label="Quantity" /></td>
+    <td class="num b-px">—</td>
+    <td class="num b-val">—</td>
+    <td><button type="button" class="btn small grey b-del" aria-label="Remove this stock">Remove</button></td></tr>`;
+}
+function basketLegs() {
+  return [...$("#basketRows").querySelectorAll("tr")].map((tr) => {
+    const [exchange, symbol] = tr.querySelector(".b-stock").value.split(":");
+    return { tr, exchange, symbol, side: tr.querySelector(".b-side").value,
+             qty: parseInt(tr.querySelector(".b-qty").value, 10) || 0 };
+  });
+}
+function addBasketRow() {
+  const used = new Set(basketLegs().map((l) => `${l.exchange}:${l.symbol}`));
+  const next = watchRows.find((r) => !used.has(`${r.exchange}:${r.symbol}`));
+  if (!next) { $("#basketMsg").textContent = "Every watchlist stock is already in this basket. Add more stocks to your watchlist first."; $("#basketMsg").className = "form-msg err"; return; }
+  $("#basketRows").insertAdjacentHTML("beforeend", basketRowHTML(`${next.exchange}:${next.symbol}`));
+  syncBasket();
+}
+$("#basketAddRow").addEventListener("click", addBasketRow);
+$("#basketRows").addEventListener("click", (e) => {
+  if (e.target.closest(".b-del")) { e.target.closest("tr").remove(); syncBasket(); }
+});
+$("#basketForm").addEventListener("input", syncBasket);
+$("#basketComposer").addEventListener("toggle", () => {
+  if (!$("#basketComposer").open) return;
+  if (!watchRows.length) {
+    $("#basketMsg").textContent = "Add stocks to your watchlist first, then build a basket from them.";
+    $("#basketMsg").className = "form-msg err";
+    return;
+  }
+  if (!$("#basketRows").children.length) { addBasketRow(); if (watchRows.length > 1) addBasketRow(); }
+  syncBasket();
+});
+
+function syncBasket() {
+  const f = $("#basketForm"), legs = basketLegs();
+  const px2 = (v) => Number(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  let total = 0;
+  legs.forEach((l) => {
+    const row = watchRows.find((r) => r.exchange === l.exchange && r.symbol === l.symbol) || {};
+    l.tr.querySelector(".b-px").textContent = row.ltp ? px2(row.ltp) : "—";
+    const val = row.ltp ? row.ltp * l.qty : 0;
+    total += val;
+    l.tr.querySelector(".b-val").textContent = val ? px2(val) : "—";
+  });
+  const dupes = legs.length !== new Set(legs.map((l) => `${l.exchange}:${l.symbol}`)).size;
+  const what = legs.map((l) => `${l.side === "BUY" ? "buy" : "sell"} ${l.qty} ${l.symbol}`).join(", ");
+  const exits = [];
+  if (Number(f.target_profit.value) > 0) exits.push(`the basket's profit reaches ₹${Number(f.target_profit.value).toLocaleString("en-IN")}`);
+  if (Number(f.max_loss.value) > 0) exits.push(`its loss reaches ₹${Number(f.max_loss.value).toLocaleString("en-IN")}`);
+  if (f.square_off_time.value) exits.push(`it's ${f.square_off_time.value}`);
+  let text = "";
+  if (dupes) text = `<span class="neg">The same stock appears twice. Each stock can be in a basket only once.</span>`;
+  else if (legs.length) {
+    text = `The agent will <b>${esc(what)}</b> ${f.product.value === "MIS" ? "intraday" : "for delivery"} `
+      + `${f.entry_time.value ? `at ${f.entry_time.value}` : "as soon as it is running"}, all together`
+      + (total ? ` (about ₹${px2(total)} of stock)` : "") + ", "
+      + (exits.length ? `and close every stock when ${exits.join(", or when ")}, whichever comes first.`
+        : `<span class="neg">but no exit is set yet. Add a take profit, a stop loss or a square-off time.</span>`);
+  }
+  $("#basketSummary").innerHTML = text;
+  requestMargin("basketCapital", { exchange: legs[0] ? legs[0].exchange : "NSE", product: f.product.value,
+    legs: legs.map((l) => ({ symbol: l.symbol, exchange: l.exchange, action: l.side, qty: l.qty })) });
+}
+
+$("#basketForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target, msg = $("#basketMsg"), legs = basketLegs();
+  const payload = {
+    kind: "stock_basket", name: f.name.value, product: f.product.value,
+    entry_time: f.entry_time.value, square_off_time: f.square_off_time.value,
+    target_profit: parseFloat(f.target_profit.value || 0), max_loss: parseFloat(f.max_loss.value || 0),
+    stocks: legs.map((l) => ({ exchange: l.exchange, symbol: l.symbol, side: l.side, qty: l.qty })),
+  };
+  const { ok, body } = await api("/api/strategies", { method: "POST", body: JSON.stringify(payload) });
+  if (!ok) { msg.textContent = body.message || "The basket wasn't added."; msg.className = "form-msg err"; return; }
+  msg.textContent = "Basket added. It runs when you press Start, and shows under Strategies.";
+  msg.className = "form-msg ok";
+  f.reset(); $("#basketRows").innerHTML = "";
+  refresh();
+  setTimeout(() => { $("#basketComposer").open = false; msg.textContent = ""; }, 2500);
+});
+
+// list of stock baskets on the watchlist page
+function renderBaskets(state) {
+  const el = $("#basketList");
+  if (!el) return;
+  const baskets = (state.strategies || []).filter((s) => s.kind === "stock_basket");
+  el.innerHTML = baskets.length ? baskets.map((b) => {
+    const legs = (b.legs || []).map((l) => `${l.action === "BUY" ? "Buy" : "Sell"} ${l.quantity} ${l.tradingsymbol}`).join(", ");
+    const open = b.status === "ENTERED";
+    return `<li><span class="r-name">${esc(b.name)} <span class="badge ${b.busy ? "busy" : b.status}">${b.busy ? "Placing orders…" : statusLabel(b.status)}</span></span>
+      <span class="r-pnl ${open || b.status === "CLOSED" ? pnlClass(b.pnl) : "muted"}">${open || b.status === "CLOSED" ? money(b.pnl) : "—"}</span>
+      <span class="r-meta">${esc(legs)}</span></li>`;
+  }).join("") : `<li class="empty-note">No baskets yet. Press New basket to group stocks from your watchlist.</li>`;
+}
+
 // ============================ NAVIGATION ============================== //
 const VIEWS = ["overview", "watchlist", "strategies", "trades", "history", "activity", "account"];
 function currentView() {
@@ -1161,7 +1286,10 @@ function showView() {
   if (v === "watchlist") {
     // "#watchlist/trade/NSE/INFY" opens the trade form for that stock
     const m = location.hash.match(/^#watchlist\/trade\/([A-Z]+)\/([A-Z0-9&\-]+)$/i);
-    loadWatchlist().then(() => { if (m) openWatchTrade(m[1].toUpperCase(), m[2].toUpperCase()); });
+    loadWatchlist().then(() => {
+      if (m) openWatchTrade(m[1].toUpperCase(), m[2].toUpperCase());
+      if (location.hash === "#watchlist/new-basket") $("#basketComposer").open = true;
+    });
   }
   window.scrollTo(0, 0);
 }

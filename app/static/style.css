@@ -296,6 +296,14 @@ select:hover, input:hover { border-color: #46505f; }
 .w-name { font-size: 12px; max-width: 320px; white-space: normal; }
 .w-px { font: 600 15px var(--display); }
 .w-actions { width: 1%; white-space: nowrap; }
+.basket-lede { margin: -4px 0 8px; font-size: 13px; max-width: 80ch; }
+.basket-stocks { display: flex; flex-direction: column; gap: 8px; }
+.basket-head { display: flex; align-items: center; justify-content: space-between; }
+.legend-like { font: 600 14px var(--display); color: var(--ink); }
+.basket-table { background: var(--raise); border-radius: 10px; }
+.basket-table th, .basket-table td { padding: 8px 12px; }
+.basket-table select, .basket-table input { padding: 6px 8px; font-size: 13.5px; }
+.basket-table .b-qty { width: 96px; text-align: right; }
 .trade-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 14px; }
 .trade-head h2 { font-size: 18px; font-weight: 700; }
 .trade-summary { margin: 0; font-size: 14px; line-height: 1.6; max-width: 80ch; }

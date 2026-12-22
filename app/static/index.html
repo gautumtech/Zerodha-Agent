@@ -23,7 +23,7 @@
     <nav class="side-nav" id="nav" aria-label="Sections">
       <a href="#overview" data-view="overview">Overview</a>
       <a href="#watchlist" data-view="watchlist">Watchlist <span class="count" id="navWatchCount"></span></a>
-      <a href="#strategies" data-view="strategies">Option strategies <span class="count" id="navStratCount"></span></a>
+      <a href="#strategies" data-view="strategies">Strategies <span class="count" id="navStratCount"></span></a>
       <a href="#trades" data-view="trades">Single trades <span class="count" id="navSetupCount"></span></a>
       <a href="#history" data-view="history">Trade history</a>
       <a href="#activity" data-view="activity">Activity</a>
@@ -134,6 +134,51 @@
           </div>
         </div>
 
+        <div class="block">
+          <div class="block-head">
+            <h2>Stock baskets</h2>
+            <button class="btn primary" type="button" data-toggle="basketComposer">New basket</button>
+          </div>
+          <p class="muted basket-lede">Several stocks traded together as one strategy. Each stock has its own side and quantity; the basket shares its entry time, square-off time and a take profit or stop loss on the combined P&amp;L.</p>
+          <ul class="running" id="basketList"></ul>
+        </div>
+
+        <details class="composer" id="basketComposer">
+          <summary class="sr-only">New basket form</summary>
+          <div class="composer-body">
+            <form id="basketForm" class="form-grid">
+              <fieldset>
+                <legend>Basket</legend>
+                <label>Name<input name="name" placeholder="e.g. IT morning" /></label>
+                <label>Product
+                  <select name="product"><option value="MIS">Intraday (MIS)</option><option value="CNC">Delivery (CNC)</option></select>
+                </label>
+              </fieldset>
+              <div class="basket-stocks">
+                <div class="basket-head"><span class="legend-like">Stocks</span>
+                  <button type="button" class="btn small quiet" id="basketAddRow">Add a stock</button></div>
+                <table class="basket-table">
+                  <thead><tr><th>Stock</th><th>Buy or sell</th><th class="num">Quantity</th><th class="num">Price now</th><th class="num">Value</th><th><span class="sr-only">Remove</span></th></tr></thead>
+                  <tbody id="basketRows"></tbody>
+                </table>
+              </div>
+              <fieldset>
+                <legend>When to enter and exit (whole basket)</legend>
+                <label>Enter at (IST, optional)<input name="entry_time" type="time" title="Leave empty to enter as soon as the agent is running" /></label>
+                <label>Take profit at (₹, 0 = off)<input name="target_profit" type="number" step="1" min="0" value="0" /></label>
+                <label>Stop at loss of (₹, 0 = off)<input name="max_loss" type="number" step="1" min="0" value="0" /></label>
+                <label>Square off at (IST, optional)<input name="square_off_time" type="time" value="15:15" /></label>
+              </fieldset>
+              <p class="trade-summary" id="basketSummary"></p>
+              <div id="basketCapital" class="capital" aria-live="polite"></div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary">Add basket</button>
+                <div id="basketMsg" class="form-msg" role="status"></div>
+              </div>
+            </form>
+          </div>
+        </details>
+
         <details class="composer" id="watchTrade">
           <summary class="sr-only">Trade form</summary>
           <div class="composer-body">
@@ -186,13 +231,13 @@
       </section>
 
       <!-- ============================== STRATEGIES ======================== -->
-      <section class="view" id="view-strategies" data-title="Option strategies" hidden>
+      <section class="view" id="view-strategies" data-title="Strategies" hidden>
         <div class="view-head">
           <div>
-            <h1>Option strategies</h1>
-            <p class="lede">Multi-leg baskets that enter together and exit on combined profit, loss or time.</p>
+            <h1>Strategies</h1>
+            <p class="lede">Option and stock baskets. Each basket enters together and exits on its combined profit, loss or time. Build stock baskets from your Watchlist.</p>
           </div>
-          <button class="btn primary" type="button" data-toggle="stratComposer">New strategy</button>
+          <button class="btn primary" type="button" data-toggle="stratComposer">New option strategy</button>
         </div>
 
         <details class="composer" id="stratComposer">

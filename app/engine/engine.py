@@ -1305,7 +1305,10 @@ class TradingEngine:
                 "exit_value": (exit_px or 0) * l.units,
             })
         exch = st.legs[0].exchange if st.legs else "NFO"
-        return charges_mod.strategy_roundtrip(legs, exchange=exch)
+        seg = ""
+        if exch in ("NSE", "BSE"):        # stock basket: equity rates, not option rates
+            seg = "equity_delivery" if st.legs[0].product == "CNC" else "equity_intraday"
+        return charges_mod.strategy_roundtrip(legs, exchange=exch, segment=seg)
 
     @staticmethod
     def _setup_charges(s: Setup) -> dict:
