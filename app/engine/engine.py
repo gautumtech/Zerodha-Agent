@@ -365,6 +365,10 @@ class TradingEngine:
         if token is None:
             return False, f"Could not find {setup.exchange}:{setup.tradingsymbol}. Check the symbol."
         setup.instrument_token = token
+        lot = self.resolver.lot_size(setup.exchange, setup.tradingsymbol)
+        if lot > 1 and setup.quantity % lot:
+            return False, (f"Quantity must be a whole number of lots. {setup.tradingsymbol} trades "
+                           f"in lots of {lot}, so use {lot}, {lot * 2}, {lot * 3}…")
         with self._lock:
             self._register(setup)
             self._persist()
@@ -427,11 +431,21 @@ class TradingEngine:
         err = strat.validate()
         if err:
             return False, err
+        corrected = []
         for leg in strat.legs:
             token = self.resolver.resolve(leg.exchange, leg.tradingsymbol)
             if token is None:
                 return False, f"Could not find {leg.exchange}:{leg.tradingsymbol}. Check the symbol."
             leg.instrument_token = token
+            # Use the contract's real exchange lot size: a quantity that isn't a
+            # whole number of lots is rejected by the exchange.
+            real_lot = self.resolver.lot_size(leg.exchange, leg.tradingsymbol)
+            if real_lot and leg.lot_size != real_lot:
+                corrected.append(f"{leg.tradingsymbol} {leg.lot_size}->{real_lot}")
+                leg.lot_size = real_lot
+        if corrected:
+            self._log_event("INFO", f"'{strat.name}': lot size set from the contract list "
+                                    f"({', '.join(corrected)}).")
         with self._lock:
             self._register_strategy(strat)
             self._persist_strategies()

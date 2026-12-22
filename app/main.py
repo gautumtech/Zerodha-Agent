@@ -413,6 +413,18 @@ def api_account(request: Request) -> JSONResponse:
     return JSONResponse(data)
 
 
+@app.get("/api/instrument")
+def api_instrument(request: Request) -> JSONResponse:
+    """Lot size and tick size of one contract, for the New trade form."""
+    exch = (request.query_params.get("exchange") or "NSE").upper()
+    sym = (request.query_params.get("symbol") or "").upper().strip()
+    if not sym:
+        return JSONResponse({"ok": False})
+    found = ENGINE.resolver.kite is not None and ENGINE.resolver.resolve(exch, sym) is not None
+    return JSONResponse({"ok": found, "lot_size": ENGINE.resolver.lot_size(exch, sym) if found else 0,
+                         "tick_size": ENGINE.resolver.tick_size(exch, sym)})
+
+
 @app.post("/api/margin")
 async def api_margin(request: Request) -> JSONResponse:
     """Capital a trade needs vs. funds available (read-only; places nothing).

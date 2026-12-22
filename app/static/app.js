@@ -187,12 +187,32 @@ function buildLegs() {
   const f = $("#stratForm");
   f.near_call.value = nc; f.near_put.value = np; f.far_call.value = fc; f.far_put.value = fp;
   let warn = !isShort && ne && fe && ne === fe
-    ? `<div class="legs-warn">Near and far expiry are the same — a calendar needs two different expiries.</div>` : "";
+    ? `<div class="legs-warn">Near and far expiry are the same. A calendar needs two different expiries.</div>` : "";
+
+  // lot size comes from the contract itself (it can differ between expiries)
+  const lots = (optChain && optChain.lots) || {};
+  const nearLot = Number(lots[ne] || 0), farLot = Number(lots[fe] || 0);
+  const lotInput = f.lot_size, hint = $("#lotHint");
+  if (nearLot > 0) {
+    lotInput.value = nearLot;
+    lotInput.readOnly = true;
+    hint.textContent = optChain.synthetic ? "(exchange lot)" : "(from the contract)";
+    hint.className = "spot-hint live";
+  } else {
+    lotInput.readOnly = false;
+    hint.textContent = "(enter the contract's lot size)";
+    hint.className = "spot-hint manual";
+  }
+  f.dataset.farLot = (!isShort && farLot > 0) ? farLot : "";
+  if (!isShort && nearLot && farLot && nearLot !== farLot) {
+    warn += `<div class="legs-warn">This expiry trades in lots of ${nearLot} but the later one in lots of ${farLot}, so the bought and sold legs won't be the same size. Pick expiries with the same lot size for a balanced calendar.</div>`;
+  }
   if (isShort && !(Number(f.max_loss.value) > 0) && !f.square_off_time.value)
-    warn += `<div class="legs-warn">Short straddle has unlimited risk on a big move — set a Max loss and/or Square-off time.</div>`;
+    warn += `<div class="legs-warn">A short straddle has unlimited risk on a big move. Set a stop loss and/or a square-off time.</div>`;
+  const live = lastState && lastState.live_prices;
   const note = optChain && optChain.synthetic
-    ? `<div class="note" style="margin:6px 0 0">Paper mode: strikes are simulated. In live mode these are your real Zerodha contracts.</div>`
-    : `<div class="note" style="margin:6px 0 0">Real Zerodha contracts · prices simulated (until a Kite Connect data subscription is active).</div>`;
+    ? `<div class="note" style="margin:6px 0 0">Simulated contracts. Log in to Kite to use your real Zerodha contracts.</div>`
+    : `<div class="note" style="margin:6px 0 0">${live ? "Real Zerodha contracts with live prices." : "Real Zerodha contracts. Prices are simulated until live market data is available."}</div>`;
   const rowFor = (action, sym) => {
     const c = parseOptionSymbol(sym || "");
     const strike = c.strike ? Number(c.strike).toLocaleString("en-IN") : "—";
@@ -304,7 +324,9 @@ function renderMarket(state) {
 }
 
 // ---- render ----
+let lastState = null;
 function render(state) {
+  lastState = state;
   $("#modeBadge").textContent = state.mode === "live" ? "Live: real orders" : "Paper: no real orders";
   $("#modeBadge").className = "mode " + state.mode;
 
@@ -916,10 +938,12 @@ function requestMargin(targetId, payload) {   // debounced: one request after th
 }
 function updateStratMargin() {
   const f = $("#stratForm"), isShort = $("#stratKind").value === "short_straddle";
-  const qty = (parseInt(f.lots.value, 10) || 0) * (parseInt(f.lot_size.value, 10) || 0);
+  const nLots = parseInt(f.lots.value, 10) || 0;
+  const qty = nLots * (parseInt(f.lot_size.value, 10) || 0);
+  const farQty = f.dataset.farLot ? nLots * Number(f.dataset.farLot) : qty;   // far expiry may differ
   const legs = isShort
     ? [{ symbol: f.near_call.value, action: "SELL", qty }, { symbol: f.near_put.value, action: "SELL", qty }]
-    : [{ symbol: f.far_call.value, action: "BUY", qty }, { symbol: f.far_put.value, action: "BUY", qty },
+    : [{ symbol: f.far_call.value, action: "BUY", qty: farQty }, { symbol: f.far_put.value, action: "BUY", qty: farQty },
        { symbol: f.near_call.value, action: "SELL", qty }, { symbol: f.near_put.value, action: "SELL", qty }];
   requestMargin("stratCapital", { exchange: $("#stratExchange").value, product: f.product.value, legs });
 }
@@ -935,14 +959,39 @@ function updateSetupMargin() {
 ["exchange", "tradingsymbol", "direction", "quantity", "product"].forEach((n) =>
   $("#setupForm")[n].addEventListener("input", updateSetupMargin));
 
+// New trade form: show the contract's lot size under Quantity
+let lotTimer = null;
+function updateSetupLot() {
+  clearTimeout(lotTimer);
+  const f = $("#setupForm"), hint = $("#qtyHint"), sym = f.tradingsymbol.value.trim();
+  if (!sym) { hint.textContent = ""; f.quantity.step = 1; return; }
+  lotTimer = setTimeout(async () => {
+    const { body } = await api(`/api/instrument?exchange=${encodeURIComponent(f.exchange.value)}&symbol=${encodeURIComponent(sym)}`);
+    const lot = Number(body.lot_size || 0);
+    if (body.ok && lot > 1) {
+      hint.textContent = `(lots of ${lot})`; hint.className = "spot-hint live";
+      f.quantity.step = lot; f.quantity.min = lot;
+      if (!f.quantity.value) { f.quantity.value = lot; updateSetupMargin(); }
+    } else {
+      hint.textContent = ""; f.quantity.step = 1; f.quantity.min = 1;
+    }
+  }, 500);
+}
+["exchange", "tradingsymbol"].forEach((n) => $("#setupForm")[n].addEventListener("input", updateSetupLot));
+
 // ============================ NAVIGATION ============================== //
 const VIEWS = ["overview", "strategies", "trades", "history", "activity", "account"];
 function currentView() {
-  const v = location.hash.slice(1);
+  const v = location.hash.slice(1).split("/")[0];
   return VIEWS.includes(v) ? v : "overview";
 }
 function showView() {
   const v = currentView();
+  // "#strategies/new" or "#trades/new" opens that page with its form showing
+  if (location.hash.endsWith("/new")) {
+    const panel = $(v === "trades" ? "#setupComposer" : "#stratComposer");
+    if (panel) { panel.open = true; composersPrimed = true; }
+  }
   VIEWS.forEach((n) => { $("#view-" + n).hidden = n !== v; });
   document.querySelectorAll("#nav a").forEach((a) => {
     if (a.dataset.view === v) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
@@ -1020,7 +1069,7 @@ function renderOverview(state) {
     ? items.map((i) => `<li><span class="r-name">${esc(i.name)}</span>
         <span class="r-pnl ${i.open ? pnlClass(i.pnl) : "muted"}">${i.open ? money(i.pnl) : "—"}</span>
         <span class="r-meta">${esc(i.meta)}</span></li>`).join("")
-    : `<li class="empty-note">Nothing is waiting or open. Set up an <a href="#strategies">option strategy</a> or a <a href="#trades">single trade</a>.</li>`;
+    : `<li class="empty-note">Nothing is waiting or open. Set up an <a href="#strategies/new">option strategy</a> or a <a href="#trades/new">single trade</a>.</li>`;
 
   // latest activity
   const ev = (state.events || []).slice(0, 6);

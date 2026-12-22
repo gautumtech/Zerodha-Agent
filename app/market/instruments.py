@@ -29,6 +29,10 @@ _SYNTH_SPEC = {
     "GOLD": (100, 72000),
     "SILVER": (100, 90000),
 }
+# Paper-mode fallback lot sizes (exchange values as of Dec 2026). With a Kite
+# login the real lot size of each contract comes from the instrument master.
+_SYNTH_LOTS = {"NIFTY": 65, "BANKNIFTY": 30, "FINNIFTY": 60, "MIDCPNIFTY": 120,
+               "SENSEX": 20, "BANKEX": 30, "CRUDEOIL": 1, "GOLD": 1, "SILVER": 1}
 _MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN",
            "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 
@@ -65,6 +69,7 @@ class InstrumentResolver:
         self.kite = kite
         self._cache: Dict[Tuple[str, str], int] = {}
         self._ticks: Dict[Tuple[str, str], float] = {}   # (exch, symbol) -> tick size
+        self._lots: Dict[Tuple[str, str], int] = {}      # (exch, symbol) -> lot size
         # option records for building a chain: exch -> list of dicts
         self._options: Dict[str, List[dict]] = {}
         # futures for "spot" lookup on currency/commodity: exch -> name -> [(expiry, symbol)]
@@ -80,6 +85,12 @@ class InstrumentResolver:
                     for inst in self.kite.instruments(exch):
                         key = (exch, inst["tradingsymbol"].upper())
                         self._cache[key] = int(inst["instrument_token"])
+                        try:
+                            lot = int(inst.get("lot_size") or 0)
+                            if lot > 0:
+                                self._lots[key] = lot
+                        except (TypeError, ValueError):
+                            pass
                         try:
                             ts = float(inst.get("tick_size") or 0)
                             if ts > 0:
@@ -101,6 +112,7 @@ class InstrumentResolver:
                                 "type": itype,
                                 "expiry": exp.isoformat() if hasattr(exp, "isoformat") else str(exp or ""),
                                 "tradingsymbol": inst["tradingsymbol"].upper(),
+                                "lot": int(inst.get("lot_size") or 0),
                             })
                 except Exception:  # noqa: BLE001
                     log.warning("could not load instruments for %s", exch)
@@ -115,6 +127,13 @@ class InstrumentResolver:
         # across restarts. Kept well above real token ranges to avoid clashes.
         raw = f"{exchange}:{tradingsymbol}".upper().encode()
         return 900_000_000 + (zlib.crc32(raw) % 90_000_000)
+
+    def lot_size(self, exchange: str, tradingsymbol: str) -> int:
+        """Exchange lot size of a contract (0 if unknown, e.g. cash equity)."""
+        if self.kite is None:
+            return 0
+        self._load_live()
+        return int(self._lots.get((exchange.upper(), tradingsymbol.upper()), 0))
 
     def tick_size(self, exchange: str, tradingsymbol: str) -> float:
         """Minimum price step for a contract (orders off the tick are rejected)."""
@@ -222,17 +241,21 @@ class InstrumentResolver:
         self._load_live()
         rows = [o for o in self._options.get(exchange, []) if o["name"] == underlying]
         by_exp: Dict[str, Dict[float, dict]] = {}
+        lots_by_exp: Dict[str, int] = {}          # lot size can differ between expiries
         for o in rows:
             slot = by_exp.setdefault(o["expiry"], {}).setdefault(
                 o["strike"], {"strike": o["strike"], "ce": "", "pe": ""})
             slot["ce" if o["type"] == "CE" else "pe"] = o["tradingsymbol"]
+            if o.get("lot"):
+                lots_by_exp[o["expiry"]] = o["lot"]
         # Drop contracts that have already expired — some exchange dumps
         # (notably BSE currency) still carry long-dead expiries.
         today = self._today_iso(exchange)
         expiries = sorted(e for e in by_exp if e and e[:10] >= today)
         chain = {e: [by_exp[e][s] for s in sorted(by_exp[e])] for e in expiries}
         return {"underlying": underlying, "exchange": exchange,
-                "expiries": expiries, "chain": chain, "synthetic": False}
+                "expiries": expiries, "chain": chain, "synthetic": False,
+                "lots": {e: lots_by_exp.get(e, 0) for e in expiries}}
 
     def _synth_chain(self, underlying: str, exchange: str) -> dict:
         step, base = _SYNTH_SPEC.get(underlying, (50, 20000))
@@ -248,8 +271,10 @@ class InstrumentResolver:
                 "ce": f"{underlying}{code}{int(k)}CE",
                 "pe": f"{underlying}{code}{int(k)}PE",
             } for k in strikes]
+        lot = _SYNTH_LOTS.get(underlying, 1)
         return {"underlying": underlying, "exchange": exchange,
-                "expiries": expiries, "chain": chain, "synthetic": True}
+                "expiries": expiries, "chain": chain, "synthetic": True,
+                "lots": {e: lot for e in expiries}}
 
     @staticmethod
     def _last_weekday_of_month(year: int, month: int, weekday: int) -> _dt.date:
