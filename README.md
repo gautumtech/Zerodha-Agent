@@ -51,6 +51,35 @@ Open http://127.0.0.1:8000 . Add a setup, press **Start**, and watch the
 simulated price move it through entry → stop-loss/target. Nothing hits a real
 exchange in this mode.
 
+## Deploying on Railway
+
+The agent is a long-running process (price feed, scheduled entry/square-off,
+stop-loss checks), so it needs an always-on host. Serverless hosts such as
+Vercel won't work. `railway.json` and `railpack.json` configure Railway.
+
+1. Create a service from this repo. Pushes to `main` deploy automatically.
+2. Attach a **volume** mounted at `/data`, so setups, strategies, trades and
+   the daily Kite token survive restarts and redeploys.
+3. Set the variables:
+
+   | Variable | Value |
+   |---|---|
+   | `DATA_DIR` | `/data` |
+   | `DASHBOARD_USER` / `DASHBOARD_PASSWORD` | the dashboard login (required; without a password every page is locked) |
+   | `KITE_API_KEY` / `KITE_API_SECRET` | from developers.kite.trade |
+   | `TRADING_MODE` | `paper` (keep it until you have tested thoroughly) |
+
+4. Generate a domain and set your Kite app's **Redirect URL** to
+   `https://<your-domain>/kite/callback`.
+5. Each morning, log in to the dashboard. If today's Kite token is missing it
+   sends you to the Zerodha login, then back. Press **Start**. The engine is
+   paused after every restart or reconnect.
+
+Real-time prices need the Kite Connect **Connect** plan (₹500/month). On the
+free Personal plan the agent runs on real contracts with simulated prices.
+Placing real orders through the API also requires a static IP registered with
+Zerodha.
+
 ## Going live (real orders, real money)
 
 1. **Get Kite Connect** at <https://developers.kite.trade> — it costs **₹500/month**.
