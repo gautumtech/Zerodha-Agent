@@ -34,6 +34,48 @@ _STATIC_DIR = os.path.join(_HERE, "static")
 
 app = FastAPI(title="Zerodha Trading Agent")
 
+
+# --------------------------------------------------------------------------- #
+#  Dashboard login (HTTP Basic auth over HTTPS)
+# --------------------------------------------------------------------------- #
+# Locally with no DASHBOARD_PASSWORD the dashboard stays open (as before).
+# When hosted, a password is mandatory: without one every page is refused, so a
+# public URL can never expose Start/Stop/order controls by accident.
+_OPEN_PATHS = {"/healthz"}
+
+
+@app.middleware("http")
+async def _require_login(request: Request, call_next):
+    if request.url.path in _OPEN_PATHS:
+        return await call_next(request)
+    pwd = SETTINGS.dashboard_password
+    if not pwd:
+        if SETTINGS.hosted:
+            return HTMLResponse(
+                "<h3>Dashboard locked</h3><p>Set the <code>DASHBOARD_PASSWORD</code> "
+                "variable on the host, then redeploy.</p>", status_code=503)
+        return await call_next(request)
+    import base64
+    import secrets
+    ok = False
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("basic "):
+        try:
+            user, _, given = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
+            ok = (secrets.compare_digest(user, SETTINGS.dashboard_user)
+                  and secrets.compare_digest(given, pwd))
+        except Exception:  # noqa: BLE001
+            ok = False
+    if not ok:
+        return HTMLResponse("Login required", status_code=401,
+                            headers={"WWW-Authenticate": 'Basic realm="Trading Agent", charset="UTF-8"'})
+    return await call_next(request)
+
+
+@app.get("/healthz")
+def healthz() -> JSONResponse:
+    return JSONResponse({"ok": True})
+
 # --------------------------------------------------------------------------- #
 #  Bootstrap: choose broker + feed based on mode and available credentials
 # --------------------------------------------------------------------------- #
@@ -336,7 +378,7 @@ def api_control(action: str) -> JSONResponse:
 @app.get("/kite/login")
 def kite_login() -> RedirectResponse:
     if not SETTINGS.api_key:
-        return JSONResponse({"ok": False, "message": "KITE_API_KEY not set in .env"}, status_code=400)
+        return JSONResponse({"ok": False, "message": "KITE_API_KEY is not set"}, status_code=400)
     return RedirectResponse(kite_session.login_url(SETTINGS.api_key))
 
 
@@ -348,6 +390,20 @@ def kite_callback(request_token: str = "", status: str = "") -> HTMLResponse:
     try:
         token = kite_session.exchange_token(SETTINGS.api_key, SETTINGS.api_secret, request_token)
         kite_session.save_access_token(token)
+        if SETTINGS.hosted:
+            # Hosted: restart the process so it boots with the new token. The
+            # host's restart policy brings it straight back; setups, strategies
+            # and trades are reloaded from the data volume.
+            import threading
+            threading.Timer(1.5, lambda: os._exit(3)).start()
+            return HTMLResponse(
+                "<h3>Login successful. Access token saved.</h3>"
+                "<p>The agent is restarting to connect with today's token "
+                "(about 20&ndash;40 seconds). The engine comes back <b>paused</b>: "
+                "press <b>Start</b> on the dashboard afterwards.</p>"
+                '<p><a href="/">Back to dashboard</a></p>'
+                '<script>setTimeout(()=>location.href="/",30000)</script>'
+            )
         return HTMLResponse(
             "<h3>Login successful. Access token saved.</h3>"
             "<p>Restart the agent to connect the live feed, or keep running in paper mode.</p>"

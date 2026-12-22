@@ -33,7 +33,28 @@ def exchange_token(api_key: str, api_secret: str, request_token: str) -> str:
 
 
 def save_access_token(token: str) -> None:
-    """Persist the access token into the .env file (KITE_ACCESS_TOKEN=...)."""
+    """Persist the daily access token.
+
+    Always written to DATA_DIR/kite_token.json (survives restarts on a hosted
+    volume, and is read first at startup). Locally it is also written into
+    .env as KITE_ACCESS_TOKEN for backward compatibility.
+    """
+    import json
+    import time
+    from ..config import SETTINGS, token_file
+
+    os.makedirs(SETTINGS.data_dir, exist_ok=True)
+    path = token_file(SETTINGS)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"access_token": token, "saved_at": time.time()}, fh)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    log.info("access token saved to %s", path)
+    if SETTINGS.hosted:
+        return          # no .env on a hosted box
+
     lines: list[str] = []
     if os.path.exists(_ENV_PATH):
         with open(_ENV_PATH, "r", encoding="utf-8") as fh:

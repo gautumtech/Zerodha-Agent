@@ -9,7 +9,10 @@ from typing import List
 from ..engine.models import Setup
 from ..engine.strategies import Strategy
 
-_DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data")
+from ..config import SETTINGS
+
+# DATA_DIR env (e.g. a Railway volume at /data) or ./data locally
+_DATA_DIR = SETTINGS.data_dir
 _SETUPS_FILE = os.path.abspath(os.path.join(_DATA_DIR, "setups.json"))
 _STRATEGIES_FILE = os.path.abspath(os.path.join(_DATA_DIR, "strategies.json"))
 _TRADES_FILE = os.path.abspath(os.path.join(_DATA_DIR, "trades.json"))
