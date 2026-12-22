@@ -65,7 +65,12 @@ class Leg:
         return int(self.lots) * int(self.lot_size)
 
     def leg_pnl(self, price: Optional[float] = None) -> float:
-        px = self.last_price if price is None else price
+        # A leg with an exit price is closed: its P&L is fixed at the exit,
+        # not at the live price that keeps moving afterwards.
+        if price is None:
+            px = self.exit_price if self.exit_price > 0 else self.last_price
+        else:
+            px = price
         if self.entry_price <= 0 or px <= 0:
             return 0.0
         if self.action == LegAction.BUY.value:

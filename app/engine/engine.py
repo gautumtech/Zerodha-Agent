@@ -876,6 +876,7 @@ class TradingEngine:
                 "qty": l.quantity,
                 "entry_price": round(l.entry_price, 2),
                 "last_price": round(l.last_price, 2),
+                "exit_price": round(l.exit_price, 2),
                 "pnl": round(l.leg_pnl(), 2),
             } for l in st.legs]
             leg_hist = list(self._strat_leg_hist.get(strat_id, []))

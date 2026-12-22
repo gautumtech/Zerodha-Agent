@@ -134,10 +134,11 @@ def logout() -> RedirectResponse:
 # --------------------------------------------------------------------------- #
 ENGINE: TradingEngine
 KITE_DATA = None   # authed KiteConnect, set only when live quotes are permitted
+KITE_AUTH = None   # authed KiteConnect whenever the login token is valid (profile/funds)
 
 
 def _bootstrap() -> TradingEngine:
-    global KITE_DATA
+    global KITE_DATA, KITE_AUTH
     kite = None
     use_live_data = False          # real quotes / tick stream (needs data subscription)
     use_live_instruments = False   # real contract master (strikes/expiries/tokens)
@@ -210,6 +211,8 @@ def _bootstrap() -> TradingEngine:
     engine.live_instruments = use_live_instruments
     engine.live_prices = use_live_data
     KITE_DATA = kite if use_live_data else None
+    KITE_AUTH = kite
+    _ACCOUNT_CACHE["ts"] = 0          # new session: don't serve stale account data
     engine_holder["engine"] = engine
     ticker.start()
     return engine
@@ -270,7 +273,8 @@ def index() -> HTMLResponse:
         user = SETTINGS.dashboard_user.replace("<", "&lt;").replace(">", "&gt;")
         html = html.replace(
             "<!--LOGOUT-->",
-            f'<span class="who">{user}</span><a class="btn small grey logout" href="/logout">Log out</a>')
+            f'<div class="side-user"><span class="who">Signed in as <b>{user}</b></span>'
+            f'<a class="logout" href="/logout">Log out</a></div>')
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
@@ -312,6 +316,101 @@ def api_option_chain(request: Request) -> JSONResponse:
     if not underlying:
         return JSONResponse({"ok": False, "message": "underlying is required"}, status_code=400)
     return JSONResponse(ENGINE.resolver.option_chain(underlying, exch))
+
+
+_ACCOUNT_CACHE: dict = {"ts": 0.0, "data": None}
+
+
+def _mask_email(email: str) -> str:
+    if not email or "@" not in email:
+        return email or ""
+    name, domain = email.split("@", 1)
+    return (name[:2] + "•" * max(1, len(name) - 2)) + "@" + domain
+
+
+def _num(v) -> float:
+    try:
+        return round(float(v or 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _segment_funds(seg: dict) -> dict:
+    """Pick the funds figures a trader actually reads from a Kite margins segment."""
+    av, ut = seg.get("available") or {}, seg.get("utilised") or {}
+    return {
+        "enabled": bool(seg.get("enabled", True)),
+        "net": _num(seg.get("net")),                       # what you can use now
+        "cash": _num(av.get("cash")),
+        "opening_balance": _num(av.get("opening_balance")),
+        "live_balance": _num(av.get("live_balance")),
+        "collateral": _num(av.get("collateral")),
+        "payin": _num(av.get("intraday_payin")),
+        "used": _num(ut.get("debits")),                     # total margin in use
+        "span": _num(ut.get("span")),
+        "exposure": _num(ut.get("exposure")),
+        "option_premium": _num(ut.get("option_premium")),
+        "m2m_realised": _num(ut.get("m2m_realised")),
+        "m2m_unrealised": _num(ut.get("m2m_unrealised")),
+    }
+
+
+@app.get("/api/account")
+def api_account(request: Request) -> JSONResponse:
+    """Kite profile + funds, plus the agent's own settings, for the Account page."""
+    import json as _json
+    import time as _time
+    from .config import token_file
+    force = request.query_params.get("refresh") == "1"
+    now = _time.time()
+    if not force and _ACCOUNT_CACHE["data"] and now - _ACCOUNT_CACHE["ts"] < 20:
+        return JSONResponse(_ACCOUNT_CACHE["data"])
+
+    saved_at = None
+    try:
+        with open(token_file(SETTINGS), "r", encoding="utf-8") as fh:
+            saved_at = _json.load(fh).get("saved_at")
+    except (OSError, ValueError):
+        pass
+    data: dict = {
+        "fetched_at": now,
+        "kite": {"keys_set": bool(SETTINGS.api_key and SETTINGS.api_secret),
+                 "connected": False, "token_saved_at": saved_at, "error": ""},
+        "agent": {"mode": ENGINE.mode, "daily_max_loss": ENGINE.daily_max_loss,
+                  "max_open_positions": ENGINE.max_open_positions,
+                  "max_order_value": SETTINGS.max_order_value,
+                  "live_instruments": ENGINE.live_instruments, "live_prices": ENGINE.live_prices},
+        "profile": None, "funds": None,
+    }
+    if KITE_AUTH is None:
+        data["kite"]["error"] = ("Kite keys are not set." if not data["kite"]["keys_set"]
+                                 else "Not logged in to Kite today.")
+    else:
+        try:
+            p = KITE_AUTH.profile()
+            data["profile"] = {
+                "name": p.get("user_name") or p.get("user_shortname") or "",
+                "user_id": p.get("user_id", ""),
+                "broker": p.get("broker", ""),
+                "email": _mask_email(p.get("email", "")),
+                "user_type": p.get("user_type", ""),
+                "exchanges": p.get("exchanges") or [],
+                "products": p.get("products") or [],
+                "order_types": p.get("order_types") or [],
+            }
+            data["kite"]["connected"] = True
+        except Exception as exc:  # noqa: BLE001
+            data["kite"]["error"] = ("Your Kite session has expired. Log in to Kite again."
+                                     if "token" in str(exc).lower() else str(exc))
+        if data["kite"]["connected"]:
+            try:
+                m = KITE_AUTH.margins()
+                data["funds"] = {seg: _segment_funds(m.get(seg) or {})
+                                 for seg in ("equity", "commodity") if m.get(seg) is not None}
+            except Exception as exc:  # noqa: BLE001
+                data["funds_error"] = str(exc)
+    _ACCOUNT_CACHE.update(ts=now, data=data)
+    return JSONResponse(data)
 
 
 # Index option underlyings -> their cash-index quote symbol on Kite.

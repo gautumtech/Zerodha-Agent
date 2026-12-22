@@ -21,6 +21,16 @@ function money(n) {
   return (v >= 0 ? "+" : "") + v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 function pnlClass(n) { return Number(n || 0) >= 0 ? "pos" : "neg"; }
+// Signed rupee amount for headline figures, e.g. +₹1,240.50 / −₹300.00
+function rupees(n) {
+  const v = Number(n || 0);
+  return (v < 0 ? "−₹" : "+₹") + Math.abs(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+// Every time on the page is shown in IST, 24-hour, whatever the browser's zone.
+function fmtIST(ts, opts = {}) {
+  return new Date(ts * 1000).toLocaleString("en-IN", Object.assign(
+    { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false }, opts));
+}
 
 // ---- populate dropdowns from server meta ----
 async function loadMeta() {
@@ -258,7 +268,7 @@ function renderDataBadge(state) {
   const inst = state.live_instruments, px = state.live_prices;
   const contracts = inst ? "real contracts" : "sim contracts";
   const prices = px ? "live prices" : "sim prices";
-  el.textContent = `${contracts} · ${prices}`;
+  el.textContent = inst && px ? "Live Zerodha prices" : inst ? "Real contracts, simulated prices" : "Simulated market";
   el.className = "data-badge " + (inst && px ? "full" : inst ? "part" : "sim");
   el.title = `Instruments: ${inst ? "Zerodha master" : "synthetic"} | Prices: ${px ? "live feed" : "simulated"}`;
 }
@@ -276,7 +286,7 @@ function renderMarket(state) {
   }
   const open = exs.filter((e) => e.open), closed = exs.filter((e) => !e.open);
   const anyOpen = open.length > 0;
-  badge.textContent = anyOpen ? `● MARKET OPEN` : `● MARKET CLOSED`;
+  badge.textContent = anyOpen ? "Market open" : "Market closed";
   badge.className = "market-badge " + (anyOpen ? "open" : "closed");
   badge.title = exs.map((e) => `${e.exchange}: ${e.open ? "open" : "closed"} (${e.hours})`).join("  |  ");
   if (banner) {
@@ -286,69 +296,82 @@ function renderMarket(state) {
       const list = (anyOpen ? closed : exs).map((e) => `${e.exchange} ${e.hours}`).join(", ");
       banner.hidden = false;
       banner.innerHTML = anyOpen
-        ? `Some markets closed — the agent won't act on: ${esc(list)}. <span>IST ${esc(now)}</span>`
-        : `Market closed — the agent is holding positions and will not enter or exit until the session opens (${esc(list)}). <span>IST ${esc(now)}</span>`;
+        ? `Some markets are closed, so the agent won't act on ${esc(list)} until they open.`
+        : `Market closed. The agent holds any open positions and won't enter or exit until the session opens (${esc(list)}).`;
     }
   }
 }
 
 // ---- render ----
 function render(state) {
-  $("#modeBadge").textContent = state.mode === "live" ? "LIVE — REAL MONEY" : "PAPER (simulated)";
+  $("#modeBadge").textContent = state.mode === "live" ? "Live: real orders" : "Paper: no real orders";
   $("#modeBadge").className = "mode " + state.mode;
 
   renderMarket(state);
 
-  $("#statusVal").textContent = state.killed ? "KILLED" : (state.running ? "Running" : "Paused");
-  $("#statusVal").style.color = state.killed ? "var(--red)" : (state.running ? "var(--green)" : "var(--amber)");
+  const phase = state.killed ? "killed" : (state.running ? "running" : "paused");
+  $("#statusVal").textContent = { killed: "Stopped by kill switch", running: "Running", paused: "Paused" }[phase];
+  $("#agentState").className = "agent-state " + phase;
+  $("#btnStart").disabled = state.running || state.killed;
+  $("#btnPause").disabled = !state.running;
+  $("#btnKill").disabled = state.killed;
+  $("#btnReset").hidden = !state.killed;
 
   const setText = (id, v) => { const el = $(id); el.textContent = money(v); el.className = "value pnl " + pnlClass(v); };
   setText("#realisedVal", state.realised_pnl);
   setText("#openVal", state.open_pnl);
-  setText("#totalVal", state.total_pnl);
-  $("#posVal").textContent = `${state.open_positions} / ${state.max_open_positions}`;
+  const setRupees = (id, v) => { const el = $(id); el.textContent = rupees(v); el.className = "pnl " + pnlClass(v); };
+  setRupees("#totalVal", state.total_pnl);
+  setRupees("#deskTotal", state.total_pnl);
+  $("#posVal").textContent = `${state.open_positions} of ${state.max_open_positions}`;
   $("#posVal").className = "value";
 
   $("#killHint").textContent = state.killed
-    ? `Kill-switch active (daily max loss ₹${state.daily_max_loss}). Press "Reset kill" then Start to resume.`
+    ? `The kill switch is on, so the agent won't trade today (daily loss limit ₹${Number(state.daily_max_loss).toLocaleString("en-IN")}). Reset it, then press Start to resume.`
     : "";
+
+  renderOverview(state);
 
   const rows = (state.setups || []).map((s) => {
     const enabled = s.enabled !== false;
     const closeBtn = s.status === "ENTERED"
-      ? `<button class="btn small amber" data-act="close" data-id="${s.id}">Close</button>` : "";
+      ? `<button class="btn small amber" data-act="close" data-id="${s.id}">Close now</button>` : "";
     const delBtn = s.status === "ENTERED"
-      ? "" : `<button class="btn small grey" data-act="delete" data-id="${s.id}">Del</button>`;
-    const toggleBtn = `<button class="btn small ${enabled ? "blue" : "grey"}" data-act="toggle" data-id="${s.id}" data-enabled="${enabled}">${enabled ? "On" : "Off"}</button>`;
+      ? "" : `<button class="btn small grey" data-act="delete" data-id="${s.id}">Delete</button>`;
+    const toggleBtn = `<button class="btn small ${enabled ? "blue" : "grey"}" data-act="toggle" data-id="${s.id}" data-enabled="${enabled}" title="${enabled ? "Armed: the agent will act on this trade. Click to disarm." : "Disarmed: the agent ignores this trade. Click to arm."}">${enabled ? "Armed" : "Disarmed"}</button>`;
+    const side = s.direction === "SHORT" ? `<span class="tag sell">Sell</span>` : `<span class="tag buy">Buy</span>`;
     return `<tr>
       <td>${esc(s.name)}</td>
-      <td>${esc(s.exchange)}:${esc(s.tradingsymbol)}</td>
-      <td>${s.direction}</td>
-      <td>${s.entry_price}${s.status === "ENTERED" ? ` <small>@${s.avg_entry_price}</small>` : ""}</td>
-      <td>${s.last_price || "—"}</td>
-      <td>${s.stoploss}</td>
-      <td>${s.target}</td>
-      <td>${s.quantity}</td>
-      <td><span class="badge ${s.status}">${s.status}</span>${s.exit_reason ? ` <small>${s.exit_reason}</small>` : ""}${s.native_exits ? ` <small title="SL & target resting on the exchange">🛡</small>` : ""}</td>
-      <td class="pnl ${pnlClass(s.pnl)}">${money(s.pnl)}</td>
+      <td class="sym">${esc(s.exchange)}:${esc(s.tradingsymbol)}</td>
+      <td>${side}</td>
+      <td class="num">${s.entry_price}${s.status === "ENTERED" ? ` <small class="muted">filled ${s.avg_entry_price}</small>` : ""}</td>
+      <td class="num">${s.last_price || "—"}</td>
+      <td class="num">${s.stoploss}</td>
+      <td class="num">${s.target}</td>
+      <td class="num">${s.quantity}</td>
+      <td><span class="badge ${s.status}">${statusLabel(s.status)}</span>${s.exit_reason ? ` <small class="muted">${reasonLabel(s.exit_reason)}</small>` : ""}${s.native_exits ? ` <small class="muted" title="Stop-loss and target are resting on the exchange">on exchange</small>` : ""}</td>
+      <td class="num pnl ${pnlClass(s.pnl)}">${money(s.pnl)}</td>
       <td>${toggleBtn} ${closeBtn} ${delBtn}</td>
     </tr>`;
   }).join("");
-  $("#setupsBody").innerHTML = rows || `<tr><td colspan="11" style="color:var(--muted)">No setups yet. Add one above.</td></tr>`;
+  $("#setupsBody").innerHTML = rows || `<tr><td colspan="11" class="empty">No single trades yet. Use <b>New trade</b> to add one.</td></tr>`;
 
   // strategies table
   const srows = (state.strategies || []).map((st) => {
     const num = (v) => Number(v || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 });
     const px = (v) => Number(v || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    // closed legs are valued at their exit price; open legs at the live price
+    const closed = st.status === "CLOSED";
+    const markPx = (l) => Number((closed && l.exit_price > 0 ? l.exit_price : l.last_price) || 0);
     const legPnl = (l) => {
-      const e = Number(l.entry_price || 0), p = Number(l.last_price || 0), q = Number(l.quantity || 0);
+      const e = Number(l.entry_price || 0), p = markPx(l), q = Number(l.quantity || 0);
       if (!e || !p) return null;
       return l.action === "SELL" ? (e - p) * q : (p - e) * q;
     };
     const legRows = (st.legs || []).map((l) => {
       const pn = legPnl(l);
       const ent = l.entry_price ? px(l.entry_price) : "—";
-      const ltp = l.last_price ? px(l.last_price) : "…";
+      const ltp = markPx(l) ? px(markPx(l)) : "…";
       const pnl = pn == null ? `<span class="muted">—</span>` : `<span class="${pnlClass(pn)}">${money(pn)}</span>`;
       const c = parseOptionSymbol(l.tradingsymbol);
       const strike = c.strike ? Number(c.strike).toLocaleString("en-IN") : "—";
@@ -366,40 +389,61 @@ function render(state) {
       </tr>`;
     }).join("");
     const legs = `<table class="leg-mini"><colgroup>
-        <col style="width:9%"><col style="width:15%"><col style="width:12%"><col style="width:11%">
-        <col style="width:8%"><col style="width:8%"><col style="width:11%"><col style="width:11%"><col style="width:15%">
+        <col style="width:9%"><col style="width:14%"><col style="width:15%"><col style="width:11%">
+        <col style="width:8%"><col style="width:7%"><col style="width:11%"><col style="width:11%"><col style="width:14%">
       </colgroup><thead><tr>
-        <th>Side</th><th>Name</th><th>Expiry</th><th class="num">Strike</th><th class="ctr">Type</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">LTP</th><th class="num" title="Profit or loss on this leg alone, before charges. SELL: (Entry − LTP) × Qty · BUY: (LTP − Entry) × Qty">Profit / Loss</th>
+        <th>Side</th><th>Name</th><th>Expiry</th><th class="num">Strike</th><th class="ctr">Type</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">${closed ? "Exit" : "LTP"}</th><th class="num" title="Profit or loss on this leg alone, before charges. SELL: (Entry − LTP) × Qty · BUY: (LTP − Entry) × Qty">Profit / Loss</th>
       </tr></thead><tbody>${legRows}</tbody></table>`;
     const exits = [];
-    if (st.entry_time) exits.push(`<span class="muted">▶ enter ${esc(st.entry_time)} IST</span>`);
-    if (st.target_profit) exits.push(`<span class="pos">▲ target +₹${num(st.target_profit)}</span>`);
-    if (st.max_loss) exits.push(`<span class="neg">▼ stop −₹${num(st.max_loss)}</span>`);
-    if (st.square_off_time) exits.push(`<span class="muted">⏱ square-off ${esc(st.square_off_time)} IST</span>`);
-    if (st.square_off_date) exits.push(`<span class="muted">📅 square-off ${esc(st.square_off_date)}</span>`);
-    const exitCell = exits.length ? exits.join("<br>") : `<span class="muted">manual only</span>`;
+    if (st.entry_time) exits.push(`<span class="muted">Enters at ${esc(st.entry_time)}</span>`);
+    if (st.target_profit) exits.push(`<span class="pos">Take profit at +₹${num(st.target_profit)}</span>`);
+    if (st.max_loss) exits.push(`<span class="neg">Stop at −₹${num(st.max_loss)}</span>`);
+    if (st.square_off_time) exits.push(`<span class="muted">Squares off at ${esc(st.square_off_time)}</span>`);
+    if (st.square_off_date) exits.push(`<span class="muted">Squares off on ${esc(st.square_off_date)}</span>`);
+    const exitCell = exits.length ? exits.map((x) => `<li>${x}</li>`).join("") : `<li class="muted">Only when you close it</li>`;
     const closeBtn = st.status === "ENTERED"
-      ? `<button class="btn small amber" data-act="close" data-id="${st.id}">Square off</button>` : "";
+      ? `<button class="btn small amber" data-act="close" data-id="${st.id}">Square off now</button>` : "";
     const delBtn = st.status === "ENTERED"
-      ? "" : `<button class="btn small grey" data-act="delete" data-id="${st.id}">Del</button>`;
-    const cost = st.entry_cost ? (st.entry_cost >= 0 ? `Dr ${money(st.entry_cost)}` : `Cr ${money(-st.entry_cost)}`) : "—";
-    return `<tr>
-      <td>${esc(st.name)}<div class="muted" style="font-size:10.5px">${esc(st.kind)}</div></td>
+      ? "" : `<button class="btn small grey" data-act="delete" data-id="${st.id}">Delete</button>`;
+    const cost = st.entry_cost ? (st.entry_cost >= 0 ? `Paid ${money(st.entry_cost).replace("+", "₹")}` : `Received ${money(-st.entry_cost).replace("+", "₹")}`) : "—";
+    return `<tr class="st-row">
+      <td class="st-main">
+        <b class="st-name">${esc(st.name)}</b>
+        <div class="muted">${esc(kindLabel(st.kind))}</div>
+        <div class="st-status"><span class="badge ${st.status}">${statusLabel(st.status)}</span>${st.exit_reason ? ` <span class="muted">${reasonLabel(st.exit_reason)}</span>` : ""}</div>
+        <ul class="st-rules">${exitCell}</ul>
+      </td>
       <td class="legs-cell">${legs}</td>
-      <td>${cost}</td>
-      <td style="font-size:11.5px">${exitCell}</td>
-      <td><span class="badge ${st.status}">${st.status}</span>${st.exit_reason ? ` <small>${st.exit_reason}</small>` : ""}</td>
-      <td class="pnl ${pnlClass(st.pnl)}">${money(st.pnl)}</td>
-      <td>${closeBtn} ${delBtn}</td>
+      <td class="num st-money">
+        <b class="pnl ${pnlClass(st.pnl)}">${money(st.pnl)}</b>
+        <div class="muted">${cost}</div>
+      </td>
+      <td class="st-actions">${closeBtn}${delBtn}</td>
     </tr>`;
   }).join("");
-  $("#stratBody").innerHTML = srows || `<tr><td colspan="7" style="color:var(--muted)">No strategies yet.</td></tr>`;
+  $("#stratBody").innerHTML = srows || `<tr><td colspan="4" class="empty">No strategies yet. Use <b>New strategy</b> to set one up.</td></tr>`;
 
   const ev = (state.events || []).map((e) => {
-    const t = new Date(e.ts * 1000).toLocaleTimeString();
-    return `<div class="evt"><span class="k">${e.kind}</span> <small>${t}</small> — ${esc(e.msg)}</div>`;
+    const t = fmtIST(e.ts, { second: "2-digit" });
+    return `<div class="evt"><small>${t}</small><span class="k">${esc(eventLabel(e.kind))}</span><span>${esc(e.msg)}</span></div>`;
   }).join("");
-  $("#events").innerHTML = ev || `<div class="evt">No activity yet.</div>`;
+  $("#events").innerHTML = ev || `<div class="evt muted">Nothing has happened yet. Activity appears here once the agent starts.</div>`;
+}
+
+// ---- plain-language labels ----
+function kindLabel(k) {
+  return { calendar_straddle: "Calendar straddle", short_straddle: "Short straddle", custom: "Custom basket" }[k] || k;
+}
+function statusLabel(s) {
+  return { PENDING: "Waiting", ENTERED: "Open", CLOSED: "Closed", CANCELLED: "Cancelled", ERROR: "Error" }[s] || s;
+}
+function reasonLabel(r) {
+  return { TARGET: "hit take-profit", MAXLOSS: "hit stop loss", STOPLOSS: "hit stop-loss", SL: "hit stop-loss",
+    SQUAREOFF: "squared off on schedule", MANUAL: "closed by you", KILL: "kill switch" }[r] || String(r).toLowerCase();
+}
+function eventLabel(k) {
+  return { START: "Started", PAUSE: "Paused", ENTRY: "Entered", EXIT: "Exited", RISK: "Risk", INFO: "Info",
+    ERROR: "Error", ORDER: "Order", KILL: "Kill switch" }[k] || k;
 }
 
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
@@ -424,14 +468,19 @@ async function refresh() {
   try {
     const { body } = await api("/api/state");
     render(body);
-    syncSelector("#chartSetupSel", "— pick a setup —",
-      (body.setups || []).map((s) => [s.id, `${s.name} (${s.tradingsymbol})`]));
-    syncSelector("#chartStratSel", "— pick a strategy —",
-      (body.strategies || []).map((s) => [s.id, `${s.name}`]));
+    // charts follow the most relevant item until you pick one yourself:
+    // an open one first, then one waiting to enter, then the newest
+    const rank = (x) => ({ ENTERED: 0, PENDING: 1 }[x.status] ?? 2);
+    const best = (arr) => [...arr].sort((a, b) => rank(a) - rank(b))[0];
+    const setups = body.setups || [], strats = body.strategies || [];
+    syncSelector("#chartSetupSel", "Pick a trade",
+      setups.map((s) => [s.id, `${s.name || s.tradingsymbol} (${s.tradingsymbol})`]), best(setups)?.id);
+    syncSelector("#chartStratSel", "Pick a strategy",
+      strats.map((s) => [s.id, `${s.name}`]), best(strats)?.id);
   } catch (_) {}
 }
 
-function syncSelector(sel_id, placeholder, items) {
+function syncSelector(sel_id, placeholder, items, fallbackId) {
   const sel = $(sel_id);
   if (!sel) return;
   const want = items.map((i) => i.join("|")).join(",");
@@ -441,54 +490,95 @@ function syncSelector(sel_id, placeholder, items) {
   sel.innerHTML = `<option value="">${placeholder}</option>` +
     items.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join("");
   if (items.some(([id]) => id === cur)) sel.value = cur;
+  else if (!sel.dataset.userPicked && fallbackId) {   // nothing chosen yet: show the best match
+    sel.value = fallbackId;
+    sel.dispatchEvent(new Event("change"));
+  }
 }
+["#chartSetupSel", "#chartStratSel"].forEach((id) =>
+  $(id).addEventListener("change", (e) => { if (e.isTrusted) e.target.dataset.userPicked = "1"; }));
 
 // ============================= CHARTS ================================= //
+const C = { gain: "#43b88f", loss: "#e8634f", brass: "#d9a93a", info: "#6fa8dc",
+  dim: "#939caa", rule: "#323a48", panel: "#232a35", raise: "#2c3441" };
+if (window.Chart) {
+  Chart.defaults.font.family = '"Red Hat Text", "Segoe UI", system-ui, sans-serif';
+  Chart.defaults.color = C.dim;
+  // Empty charts: show the last 30 minutes (not 1970) and say why it's blank.
+  Chart.register({
+    id: "emptyState",
+    beforeUpdate(chart) {
+      const has = chart.data.datasets.some((d) => (d.data || []).length);
+      const x = chart.options.scales && chart.options.scales.x;
+      if (!x) return;
+      if (has) { delete x.min; delete x.max; }
+      else { const now = Date.now() / 1000; x.min = now - 1800; x.max = now; }
+    },
+    afterDraw(chart) {
+      if (chart.data.datasets.some((d) => (d.data || []).length)) return;
+      const { ctx, chartArea: a } = chart;
+      ctx.save();
+      ctx.fillStyle = C.dim;
+      ctx.font = '13px "Red Hat Text", system-ui, sans-serif';
+      ctx.textAlign = "center";
+      ctx.fillText(chart.canvas.dataset.empty || "No data yet", (a.left + a.right) / 2, (a.top + a.bottom) / 2);
+      ctx.restore();
+    },
+  });
+}
 const timeTicks = {
   type: "linear",
-  ticks: { color: "#8a96ad", maxTicksLimit: 6, callback: (v) => new Date(v * 1000).toLocaleTimeString() },
-  grid: { color: "#2a3346" },
+  ticks: { color: C.dim, maxTicksLimit: 6,
+    callback: (v) => fmtIST(v) },
+  grid: { color: C.rule },
 };
-const yAxis = { ticks: { color: "#8a96ad" }, grid: { color: "#2a3346" } };
+const yAxis = { ticks: { color: C.dim }, grid: { color: C.rule } };
 
 let equityChart, stratPnlChart, stratLegChart;   // Chart.js (line)
 let priceLC, candleSeries, priceLines = [], priceChartId = null;   // lightweight-charts (candles)
-const LEG_COLORS = ["#e74c3c", "#f39c12", "#2ecc71", "#4aa3ff", "#9b59b6", "#1abc9c"];
+const LEG_COLORS = ["#e8634f", "#d9a93a", "#43b88f", "#6fa8dc", "#b48ad8", "#5cc6c0"];
+
+// autoSize: the chart tracks its container's size, so charts created on a
+// hidden page draw correctly when that page is opened.
+function lcOptions() {
+  return {
+    autoSize: true,
+    layout: { background: { color: C.panel }, textColor: C.dim, fontSize: 11,
+      fontFamily: '"Red Hat Text", "Segoe UI", system-ui, sans-serif' },
+    grid: { vertLines: { color: C.rule }, horzLines: { color: C.rule } },
+    timeScale: { timeVisible: true, secondsVisible: true, borderColor: C.rule,
+      tickMarkFormatter: (t) => fmtIST(t) },          // axis labels in IST
+    localization: { timeFormatter: (t) => fmtIST(t, { second: "2-digit" }) + " IST" },
+    rightPriceScale: { borderColor: C.rule },
+    crosshair: { mode: 0 },
+  };
+}
 
 function initCharts() {
   if (window.Chart) {
     equityChart = new Chart($("#equityChart"), {
       type: "line",
-      data: { datasets: [{ label: "Total P&L", data: [], borderColor: "#2ecc71", backgroundColor: "rgba(46,204,113,.12)", borderWidth: 2, pointRadius: 0, fill: true, tension: 0.25 }] },
-      options: { animation: false, responsive: true, parsing: false,
+      data: { datasets: [{ label: "Total P&L", data: [], borderColor: C.gain, backgroundColor: "rgba(67,184,143,.12)", borderWidth: 2, pointRadius: 0, fill: true, tension: 0.25 }] },
+      options: { animation: false, responsive: true, maintainAspectRatio: false, parsing: false,
         plugins: { legend: { display: false } }, scales: { x: timeTicks, y: yAxis } },
     });
     stratPnlChart = new Chart($("#stratPnlChart"), {
       type: "line", data: { datasets: [] },
-      options: { animation: false, responsive: true, parsing: false,
+      options: { animation: false, responsive: true, maintainAspectRatio: false, parsing: false,
         plugins: { legend: { display: false } }, scales: { x: timeTicks, y: yAxis } },
     });
     stratLegChart = new Chart($("#stratLegChart"), {
       type: "line", data: { datasets: [] },
-      options: { animation: false, responsive: true, parsing: false,
+      options: { animation: false, responsive: true, maintainAspectRatio: false, parsing: false,
         plugins: { legend: { display: false } }, scales: { x: timeTicks, y: yAxis } },
     });
   }
   if (window.LightweightCharts) {
-    const el = $("#priceChart");
-    priceLC = LightweightCharts.createChart(el, {
-      width: el.clientWidth, height: 230,
-      layout: { background: { color: "#1f2838" }, textColor: "#8a96ad", fontSize: 11 },
-      grid: { vertLines: { color: "#2a3346" }, horzLines: { color: "#2a3346" } },
-      timeScale: { timeVisible: true, secondsVisible: true, borderColor: "#2a3346" },
-      rightPriceScale: { borderColor: "#2a3346" },
-      crosshair: { mode: 0 },
-    });
+    priceLC = LightweightCharts.createChart($("#priceChart"), lcOptions());
     candleSeries = priceLC.addCandlestickSeries({
-      upColor: "#2ecc71", downColor: "#e74c3c", borderVisible: false,
-      wickUpColor: "#2ecc71", wickDownColor: "#e74c3c",
+      upColor: C.gain, downColor: C.loss, borderVisible: false,
+      wickUpColor: C.gain, wickDownColor: C.loss,
     });
-    window.addEventListener("resize", () => priceLC.applyOptions({ width: el.clientWidth }));
   }
 }
 
@@ -502,7 +592,7 @@ async function updateEquity() {
   equityChart.data.datasets[0].data = (body.series || []).map((p) => ({ x: p.ts, y: p.total }));
   const last = (body.series || [])[body.series.length - 1];
   const up = !last || last.total >= 0;
-  equityChart.data.datasets[0].borderColor = up ? "#2ecc71" : "#e74c3c";
+  equityChart.data.datasets[0].borderColor = up ? C.gain : C.loss;
   equityChart.data.datasets[0].backgroundColor = up ? "rgba(46,204,113,.12)" : "rgba(231,76,60,.12)";
   equityChart.update("none");
 }
@@ -510,11 +600,18 @@ async function updateEquity() {
 async function updatePriceChart() {
   if (!candleSeries) return;
   const id = $("#chartSetupSel").value;
-  if (!id) { candleSeries.setData([]); candleSeries.setMarkers([]); clearPriceLines(); return; }
+  const frame = $("#priceChart");
+  if (!id) {
+    candleSeries.setData([]); candleSeries.setMarkers([]); clearPriceLines();
+    frame.dataset.empty = $("#chartSetupSel").options.length > 1 ? "Pick a trade to see its price chart." : "Add a single trade to see its price chart.";
+    return;
+  }
   const { ok, body } = await api(`/api/chart/${id}`);
   if (!ok) return;
   const candles = (body.candles || []).map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close }));
   candleSeries.setData(candles);
+  if (candles.length) delete frame.dataset.empty;
+  else frame.dataset.empty = "Price history builds while the market is open.";
 
   // horizontal levels (recreate when the setup OR the levels filter changes)
   if (priceChartId !== id) {
@@ -523,16 +620,16 @@ async function updatePriceChart() {
     const show = (k) => pick === "all" || pick.split(",").includes(k);
     const addLine = (price, color, title) => price && priceLines.push(candleSeries.createPriceLine({
       price, color, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title }));
-    if (show("entry")) addLine(body.entry_price, "#8a96ad", "entry");
-    if (show("sl")) addLine(body.stoploss, "#e74c3c", "SL");
-    if (show("target")) addLine(body.target, "#2ecc71", "target");
+    if (show("entry")) addLine(body.entry_price, C.dim, "entry");
+    if (show("sl")) addLine(body.stoploss, C.loss, "SL");
+    if (show("target")) addLine(body.target, C.gain, "target");
     priceChartId = id;
   }
 
   const iv = body.interval || 5;
   const markers = (body.marks || []).map((m) => m.kind === "ENTRY"
-    ? { time: Math.floor(m.ts / iv) * iv, position: "belowBar", color: "#4aa3ff", shape: "arrowUp", text: "Entry" }
-    : { time: Math.floor(m.ts / iv) * iv, position: "aboveBar", color: "#f1c40f", shape: "arrowDown", text: m.reason || "Exit" })
+    ? { time: Math.floor(m.ts / iv) * iv, position: "belowBar", color: C.info, shape: "arrowUp", text: "Entry" }
+    : { time: Math.floor(m.ts / iv) * iv, position: "aboveBar", color: C.brass, shape: "arrowDown", text: m.reason || "Exit" })
     .sort((a, b) => a.time - b.time);
   candleSeries.setMarkers(markers);
 }
@@ -558,18 +655,18 @@ async function updateStratPnl() {
   const band = (y, color) => ({ data: [{ x: x0, y }, { x: x1, y }], borderColor: color,
     borderWidth: 1.4, borderDash: [6, 4], pointRadius: 0, fill: false });
   const ds = [
-    { label: "P&L", data: series, borderColor: "#4aa3ff", backgroundColor: "rgba(74,163,255,.10)", borderWidth: 2, pointRadius: 0, tension: 0.2, fill: true },
+    { label: "P&L", data: series, borderColor: C.info, backgroundColor: "rgba(111,168,220,.12)", borderWidth: 2, pointRadius: 0, tension: 0.2, fill: true },
     band(0, "#5a6678"),
   ];
-  if (body.target_profit) ds.push(band(body.target_profit, "#2ecc71"));
-  if (body.max_loss) ds.push(band(-Math.abs(body.max_loss), "#e74c3c"));
+  if (body.target_profit) ds.push(band(body.target_profit, C.gain));
+  if (body.max_loss) ds.push(band(-Math.abs(body.max_loss), C.loss));
   // entry trigger (blue dot, sits on the zero line where the basket was entered)
   ds.push({ label: "entry", type: "scatter", showLine: false, pointRadius: 6, pointStyle: "triangle",
-    pointBackgroundColor: "#4aa3ff", borderColor: "#0f1420", borderWidth: 1,
+    pointBackgroundColor: C.info, borderColor: C.panel, borderWidth: 1,
     data: marks.filter((m) => m.kind === "ENTRY").map((m) => ({ x: m.ts, y: 0 })) });
   // exit trigger (yellow dot at the realised P&L)
   ds.push({ label: "exit", type: "scatter", showLine: false, pointRadius: 6,
-    pointBackgroundColor: "#f1c40f", borderColor: "#0f1420", borderWidth: 1,
+    pointBackgroundColor: C.brass, borderColor: C.panel, borderWidth: 1,
     data: marks.filter((m) => m.kind === "EXIT").map((m) => ({ x: m.ts, y: m.price })) });
   stratPnlChart.data.datasets = ds;
   stratPnlChart.update("none");
@@ -607,17 +704,13 @@ async function updateLegCandles() {
       const cdiv = document.createElement("div");
       cdiv.className = "leg-candle-chart";
       box.appendChild(cdiv); host.appendChild(box);
-      const chart = LightweightCharts.createChart(cdiv, {
-        width: cdiv.clientWidth, height: 180,
-        layout: { background: { color: "#1f2838" }, textColor: "#8a96ad", fontSize: 10 },
-        grid: { vertLines: { color: "#2a3346" }, horzLines: { color: "#2a3346" } },
-        timeScale: { timeVisible: true, secondsVisible: true, borderColor: "#2a3346" },
-        rightPriceScale: { borderColor: "#2a3346" },
-        crosshair: { mode: 0 },
-      });
+      const opts = lcOptions();
+      opts.layout.background = { color: C.raise };
+      opts.layout.fontSize = 10;
+      const chart = LightweightCharts.createChart(cdiv, opts);
       const series = chart.addCandlestickSeries({
-        upColor: "#2ecc71", downColor: "#e74c3c", borderVisible: false,
-        wickUpColor: "#2ecc71", wickDownColor: "#e74c3c",
+        upColor: C.gain, downColor: C.loss, borderVisible: false,
+        wickUpColor: C.gain, wickDownColor: C.loss,
       });
       legCandles.charts.push({ chart, series, entry: null, entryLine: null, div: cdiv });
     });
@@ -629,10 +722,11 @@ async function updateLegCandles() {
     if (!slot) return;
     slot.series.setData((l.candles || []).map((c) => ({
       time: c.time, open: c.open, high: c.high, low: c.low, close: c.close })));
+    slot.div.dataset.empty = (l.candles || []).length ? "" : "1";
     if (l.entry_price && slot.entry !== l.entry_price) {
       if (slot.entryLine) { try { slot.series.removePriceLine(slot.entryLine); } catch (_) {} }
       slot.entryLine = slot.series.createPriceLine({
-        price: l.entry_price, color: "#8a96ad", lineWidth: 1, lineStyle: 2,
+        price: l.entry_price, color: C.dim, lineWidth: 1, lineStyle: 2,
         axisLabelVisible: true, title: "entry" });
       slot.entry = l.entry_price;
     }
@@ -646,7 +740,7 @@ function renderStratLegs(body) {
   const hasData = legs.some((l) => (l.points || []).length);
   if (!hasData) {
     stratLegChart.data.datasets = []; stratLegChart.update("none");
-    if (legend) legend.innerHTML = body ? `<span>No leg data yet — legs are sampled while the basket is live.</span>` : "";
+    if (legend) legend.innerHTML = "";
     return;
   }
   const ds = legs.map((l, i) => {
@@ -675,41 +769,53 @@ function renderStratDetail(el, b) {
   const cls = (v) => (v > 0 ? "pos" : v < 0 ? "neg" : "");
   const exitMark = (b.marks || []).filter((m) => m.kind === "EXIT")[0];
   const entryMark = (b.marks || []).filter((m) => m.kind === "ENTRY")[0];
-  const tfmt = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString() : "—";
+  const tfmt = (ts) => ts ? fmtIST(ts, { second: "2-digit" }) + " IST" : "—";
   const ch = b.charges || {};
   const chTotal = ch.total || 0;
   const netAfter = (b.pnl || 0) - chTotal;
-  const tiles = [
-    ["Status", b.status],
-    ["Net P&L", `<span class="${cls(b.pnl)}">${money(b.pnl)}</span>`],
-    ["Charges (est)", `<span class="neg">${money(-chTotal)}</span>`],
-    ["Net after charges", `<span class="${cls(netAfter)}">${money(netAfter)}</span>`],
-    ["Entry debit", money(b.entry_cost)],
-    ["Target", b.target_profit ? money(b.target_profit) : "—"],
-    ["Max loss", b.max_loss ? money(-Math.abs(b.max_loss)) : "—"],
-    ["Entry time", b.entry_time ? `${esc(b.entry_time)} IST` : "—"],
-    ["Square-off", b.square_off_time ? `${esc(b.square_off_time)} IST` : "—"],
-    ["Entered at", tfmt(entryMark && entryMark.ts)],
-    ["Exit", exitMark ? `${exitMark.reason || "—"} @ ${tfmt(exitMark.ts)}` : "—"],
-  ];
-  const legRows = (b.legs || []).map((l) => `<tr>
-    <td>${l.role}</td>
-    <td><span class="tag ${l.action === "BUY" ? "buy" : "sell"}">${l.action}</span></td>
-    <td class="sym">${l.symbol}</td>
+  const closed = b.status === "CLOSED";
+  const amt = (v) => inr(Number(v || 0));
+  const cost = Number(b.entry_cost || 0);
+  const stat = (label, value) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
+  const figures = `<dl class="stat-row">
+    ${stat("Net P&L", `<b class="${cls(b.pnl)}">${rupees(b.pnl)}</b>`)}
+    ${stat(closed ? "Charges" : "Charges if closed now", `<span class="neg">${rupees(-chTotal)}</span>`)}
+    ${stat("After charges", `<span class="${cls(netAfter)}">${rupees(netAfter)}</span>`)}
+    ${stat(cost >= 0 ? "Paid to enter" : "Received to enter", amt(Math.abs(cost)))}
+  </dl>`;
+  const row = (label, value) => `<dt>${label}</dt><dd>${value}</dd>`;
+  const facts = `<dl class="kv detail-kv">
+    ${row("Status", `<span class="badge ${b.status}">${statusLabel(b.status)}</span>`)}
+    ${row("Take profit at", b.target_profit ? `+${amt(b.target_profit)}` : "Off")}
+    ${row("Stop at loss of", b.max_loss ? amt(Math.abs(b.max_loss)) : "Off")}
+    ${row("Enters at", b.entry_time ? `${esc(b.entry_time)} IST` : "As soon as the agent runs")}
+    ${row("Squares off at", b.square_off_time ? `${esc(b.square_off_time)} IST` : "Not scheduled")}
+    ${entryMark ? row("Entered", tfmt(entryMark.ts)) : ""}
+    ${exitMark ? row("Closed", `${tfmt(exitMark.ts)}, ${esc(reasonLabel(exitMark.reason))}`) : ""}
+  </dl>`;
+  const legRows = (b.legs || []).map((l) => {
+    const markPx = closed && l.exit_price > 0 ? l.exit_price : l.last_price;
+    return `<tr>
+    <td>${esc(l.role)}</td>
+    <td><span class="tag ${l.action === "BUY" ? "buy" : "sell"}">${l.action === "BUY" ? "Buy" : "Sell"}</span></td>
+    <td class="sym">${esc(l.symbol)}</td>
     <td class="num">${l.qty}</td>
     <td class="num">${l.entry_price || "—"}</td>
-    <td class="num">${l.last_price || "—"}</td>
-    <td class="num ${cls(l.pnl)}">${money(l.pnl)}</td></tr>`).join("");
+    <td class="num">${markPx || "—"}</td>
+    <td class="num ${cls(l.pnl)}">${rupees(l.pnl)}</td></tr>`;
+  }).join("");
+  const chItems = [["Brokerage", ch.brokerage], ["STT", ch.stt], ["Exchange fee", ch.exchange_txn],
+    ["GST", ch.gst], ["Stamp duty", ch.stamp_duty], ["SEBI fee", ch.sebi]].filter(([, v]) => Number(v));
   const chBreak = (ch.total != null) ? `<div class="charges-break">
-    <b>Charges (est. round trip): ${money(ch.total)}</b> —
-    brokerage ${money(ch.brokerage)} · STT ${money(ch.stt)} · exch ${money(ch.exchange_txn)} ·
-    GST ${money(ch.gst)} · stamp ${money(ch.stamp_duty)} · SEBI ${money(ch.sebi)}
-    <span class="muted">(${ch.orders} orders; estimate — verify on zerodha.com/charges)</span>
+    <div class="charges-title">Zerodha charges for the round trip: <b>${amt(ch.total)}</b>
+      <span class="muted">(${ch.orders} orders, an estimate)</span></div>
+    <dl class="charges-list">${chItems.map(([k, v]) => `<div><dt>${k}</dt><dd>${amt(v)}</dd></div>`).join("")}</dl>
   </div>` : "";
   el.innerHTML = `
-    <div class="strat-tiles">${tiles.map(([k, v]) => `<div class="tile"><span>${k}</span><b>${v}</b></div>`).join("")}</div>
+    <div class="detail-top">${figures}${facts}</div>
     ${legRows ? `<table class="leg-table"><thead><tr>
-      <th>Leg</th><th>Side</th><th>Symbol</th><th>Qty</th><th>Entry</th><th>LTP</th><th>P&amp;L</th>
+      <th>Leg</th><th>Side</th><th>Contract</th><th class="num">Qty</th><th class="num">Entry</th>
+      <th class="num">${closed ? "Exit" : "LTP"}</th><th class="num">P&amp;L</th>
       </tr></thead><tbody>${legRows}</tbody></table>` : ""}
     ${chBreak}`;
 }
@@ -720,24 +826,28 @@ async function updateTrades() {
   const trades = body.trades || [], s = body.stats || {};
   const stats = $("#tradeStats");
   if (stats) {
+    const stat = (label, value) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
     stats.innerHTML = trades.length
-      ? `gross <b class="${pnlClass(s.gross_pnl)}">${money(s.gross_pnl)}</b> · `
-        + `charges <span class="neg">${money(-(s.total_charges || 0))}</span> · `
-        + `net <b class="${pnlClass(s.net_pnl)}">${money(s.net_pnl)}</b> · `
-        + `${s.count} trades · ${s.win_rate}% win (${s.wins}W / ${s.losses}L)`
+      ? `<dl class="stat-row">`
+        + stat("Net after charges", `<b class="${pnlClass(s.net_pnl)}">${money(s.net_pnl)}</b>`)
+        + stat("Before charges", `<span class="${pnlClass(s.gross_pnl)}">${money(s.gross_pnl)}</span>`)
+        + stat("Charges paid", `<span class="neg">${money(-(s.total_charges || 0))}</span>`)
+        + stat("Trades", `${s.count}`)
+        + stat("Win rate", `${s.win_rate}% <span class="muted">(${s.wins} won, ${s.losses} lost)</span>`)
+        + `</dl>`
       : "";
   }
-  const tfmt = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString() : "—";
+  const tfmt = (ts) => ts ? fmtIST(ts, { day: "numeric", month: "short" }) : "—";
   const px = (v) => (v == null ? "—" : Number(v).toLocaleString("en-IN", { maximumFractionDigits: 2 }));
   const rows = trades.map((t) => `<tr>
     <td>${tfmt(t.exit_time)}</td>
     <td>${esc(t.name)}</td>
     <td class="sym">${esc(t.symbol)}</td>
-    <td><span class="tag ${t.side === "LONG" || t.side === "BUY" ? "buy" : t.side === "SHORT" ? "sell" : "basket"}">${esc(t.side)}</span></td>
+    <td><span class="tag ${t.side === "LONG" || t.side === "BUY" ? "buy" : t.side === "SHORT" ? "sell" : "basket"}">${esc({ LONG: "Buy", BUY: "Buy", SHORT: "Sell", SELL: "Sell", BASKET: "Basket" }[t.side] || t.side)}</span></td>
     <td class="num">${t.qty}</td>
     <td class="num">${px(t.entry_price)}</td>
     <td class="num">${px(t.exit_price)}</td>
-    <td>${esc(t.reason)}</td>
+    <td>${esc(reasonLabel(t.reason))}</td>
     <td class="num pnl ${pnlClass(t.pnl)}">${money(t.pnl)}</td>
     <td class="num neg">${t.charges != null ? money(-t.charges) : "—"}</td>
     <td class="num pnl ${pnlClass(t.net_pnl != null ? t.net_pnl : t.pnl)}">${money(t.net_pnl != null ? t.net_pnl : t.pnl)}</td></tr>`).join("");
@@ -753,11 +863,253 @@ async function refreshCharts() {
   await updateTrades();
 }
 
-window.addEventListener("resize", () => {
-  legCandles.charts.forEach((c) => { try { c.chart.applyOptions({ width: c.div.clientWidth }); } catch (_) {} });
+// ============================ NAVIGATION ============================== //
+const VIEWS = ["overview", "strategies", "trades", "history", "activity", "account"];
+function currentView() {
+  const v = location.hash.slice(1);
+  return VIEWS.includes(v) ? v : "overview";
+}
+function showView() {
+  const v = currentView();
+  VIEWS.forEach((n) => { $("#view-" + n).hidden = n !== v; });
+  document.querySelectorAll("#nav a").forEach((a) => {
+    if (a.dataset.view === v) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  });
+  document.title = `${$("#view-" + v).dataset.title} | Trading Agent`;
+  if (v === "account") loadAccount();
+  window.scrollTo(0, 0);
+}
+window.addEventListener("hashchange", showView);
+
+// "New strategy" / "New trade" buttons open and close their form
+document.querySelectorAll("[data-toggle]").forEach((btn) => {
+  const panel = document.getElementById(btn.dataset.toggle);
+  const label = btn.textContent;
+  const sync = () => { btn.textContent = panel.open ? "Hide form" : label; btn.setAttribute("aria-expanded", panel.open); };
+  btn.addEventListener("click", () => {
+    panel.open = !panel.open; sync();
+    if (panel.open) {
+      panel.scrollIntoView({ behavior: "smooth", block: "start" });
+      const first = panel.querySelector("select, input:not([type=hidden])");
+      if (first) first.focus({ preventScroll: true });
+    }
+  });
+  panel.addEventListener("toggle", sync);
 });
 
+// ============================== OVERVIEW =============================== //
+const ACTIVE = new Set(["PENDING", "ENTERED"]);
+let composersPrimed = false;
+
+function istNow() {   // minutes since midnight IST, from the browser clock
+  const d = new Date();
+  return ((d.getUTCHours() * 60 + d.getUTCMinutes() + d.getUTCSeconds() / 60 + 330) % 1440);
+}
+function hhmmToMin(t) { const [h, m] = String(t || "").split(":").map(Number); return h * 60 + (m || 0); }
+function minToHHMM(m) { m = Math.floor(m); return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`; }
+
+function renderOverview(state) {
+  const strats = state.strategies || [], setups = state.setups || [];
+
+  // sidebar counts: things still waiting or open; brass when something is open
+  const count = (id, items) => {
+    const el = $(id), act = items.filter((x) => ACTIVE.has(x.status));
+    el.textContent = act.length || "";
+    el.className = "count" + (act.some((x) => x.status === "ENTERED") ? " live" : "");
+    el.title = act.length ? `${act.length} waiting or open` : "";
+  };
+  count("#navStratCount", strats);
+  count("#navSetupCount", setups);
+
+  // open the "new" forms on first load when there is nothing yet
+  if (!composersPrimed) {
+    composersPrimed = true;
+    if (!strats.length) $("#stratComposer").open = true;
+    if (!setups.length) $("#setupComposer").open = true;
+  }
+
+  // running now
+  const now = istNow();
+  const nextFor = (st) => {
+    if (st.status === "PENDING" && st.entry_time && hhmmToMin(st.entry_time) > now) return `enters at ${st.entry_time}`;
+    if (st.status === "PENDING") return "waiting for its entry";
+    if (st.square_off_time) return `squares off at ${st.square_off_time}`;
+    return "open";
+  };
+  const items = [
+    ...strats.filter((s) => ACTIVE.has(s.status)).map((s) => ({
+      name: s.name, meta: `${kindLabel(s.kind)}, ${nextFor(s)}`, pnl: s.pnl, open: s.status === "ENTERED" })),
+    ...setups.filter((s) => ACTIVE.has(s.status)).map((s) => ({
+      name: s.name || s.tradingsymbol,
+      meta: `${s.direction === "SHORT" ? "Sell" : "Buy"} ${s.tradingsymbol}, ${s.status === "ENTERED" ? "open" : `waits for ${s.entry_price}`}`,
+      pnl: s.pnl, open: s.status === "ENTERED" })),
+  ];
+  $("#ovRunning").innerHTML = items.length
+    ? items.map((i) => `<li><span class="r-name">${esc(i.name)}</span>
+        <span class="r-pnl ${i.open ? pnlClass(i.pnl) : "muted"}">${i.open ? money(i.pnl) : "—"}</span>
+        <span class="r-meta">${esc(i.meta)}</span></li>`).join("")
+    : `<li class="empty-note">Nothing is waiting or open. Set up an <a href="#strategies">option strategy</a> or a <a href="#trades">single trade</a>.</li>`;
+
+  // latest activity
+  const ev = (state.events || []).slice(0, 6);
+  $("#ovActivity").innerHTML = ev.length
+    ? ev.map((e) => `<li><time>${fmtIST(e.ts)}</time>
+        <span class="k">${esc(eventLabel(e.kind))}</span><span>${esc(e.msg)}</span></li>`).join("")
+    : `<li class="empty-note">No activity yet. Press Start and the agent's actions will show here.</li>`;
+
+  renderRail(strats);
+}
+
+// The trading day as a rail: 09:15 to 15:30 IST, with "now" and every
+// scheduled entry (triangle) and square-off (square) of active strategies.
+const SESSION = { open: 9 * 60 + 15, close: 15 * 60 + 30 };
+function renderRail(strats) {
+  const rail = $("#sessionRail");
+  if (!rail) return;
+  const span = SESSION.close - SESSION.open;
+  const now = istNow();
+  const pct = (m) => Math.min(100, Math.max(0, ((m - SESSION.open) / span) * 100));
+  const ticks = [SESSION.open, 600, 660, 720, 780, 840, 900, SESSION.close];
+
+  let html = `<div class="rail-track"></div><div class="rail-done" style="width:${pct(now)}%"></div>`;
+  html += ticks.map((m) => `<span class="rail-tick${m === SESSION.open || m === SESSION.close ? " edge" : ""}" style="left:${pct(m)}%">${minToHHMM(m)}</span>`).join("");
+
+  const evs = [];
+  strats.forEach((s) => {
+    const live = ACTIVE.has(s.status);
+    if (!live && s.status !== "CLOSED") return;
+    if (s.entry_time) evs.push({ m: hhmmToMin(s.entry_time), kind: "entry",
+      done: s.status !== "PENDING" || hhmmToMin(s.entry_time) <= now, text: `${s.name}: enters at ${s.entry_time}` });
+    if (s.square_off_time) evs.push({ m: hhmmToMin(s.square_off_time), kind: "exit",
+      done: !live || hhmmToMin(s.square_off_time) <= now, text: `${s.name}: squares off at ${s.square_off_time}` });
+  });
+  html += evs.map((e) => {
+    const outside = e.m < SESSION.open || e.m > SESSION.close ? " (outside the equity session)" : "";
+    return `<span class="rail-ev ${e.kind}${e.done ? " done" : ""}" tabindex="0" style="left:${pct(e.m)}%"
+      aria-label="${esc(e.text + outside)}"><i></i><span class="tip">${esc(e.text + outside)}</span></span>`;
+  }).join("");
+
+  if (now >= SESSION.open - 30 && now <= SESSION.close + 30) {
+    html += `<div class="rail-now" style="left:${pct(now)}%"><span>${minToHHMM(now)}</span></div>`;
+  }
+  rail.innerHTML = html;
+
+  const upcoming = evs.filter((e) => !e.done && e.m > now).sort((a, b) => a.m - b.m)[0];
+  let note;
+  if (now < SESSION.open) note = `Equity market opens at 09:15, in ${fmtDur(SESSION.open - now)}.`;
+  else if (now > SESSION.close) note = "Equity session is over for today.";
+  else note = `${fmtDur(SESSION.close - now)} left in the session.`;
+  if (upcoming) note += ` Next: ${upcoming.text.replace(":", ",")}.`;
+  $("#railNote").textContent = note;
+}
+function fmtDur(min) {
+  const h = Math.floor(min / 60), m = Math.round(min % 60);
+  return h ? `${h} h ${m} min` : `${m} min`;
+}
+
+// IST clock in the top bar
+function tickClock() {
+  $("#clockIST").textContent = new Date().toLocaleTimeString("en-IN",
+    { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false }) + " IST";
+}
+
+// =============================== ACCOUNT =============================== //
+const inr = (v) => {
+  const n = Number(v || 0);
+  return (n < 0 ? "−₹" : "₹") + Math.abs(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+};
+async function loadAccount(force = false) {
+  const el = $("#acctBody");
+  if (!el.dataset.loaded) el.innerHTML = `<div class="block muted">Loading your account…</div>`;
+  const { ok, body } = await api("/api/account" + (force ? "?refresh=1" : ""));
+  if (!ok) {
+    el.innerHTML = `<div class="block">Account details didn't load. Check your connection, then press Refresh.</div>`;
+    return;
+  }
+  el.dataset.loaded = "1";
+  el.innerHTML = renderAccount(body);
+}
+$("#acctRefresh").addEventListener("click", () => loadAccount(true));
+setInterval(() => { if (currentView() === "account") loadAccount(); }, 30000);
+
+function renderAccount(b) {
+  const k = b.kite || {}, p = b.profile, f = b.funds || {}, a = b.agent || {};
+  const chips = (arr) => `<div class="chips">${(arr || []).map((x) => `<span>${esc(x)}</span>`).join("") || "—"}</div>`;
+  const row = (label, value) => `<dt>${label}</dt><dd>${value}</dd>`;
+  let html = "";
+
+  if (!k.connected) {
+    html += `<div class="acct-alert"><p>${esc(k.error || "Not connected to Kite.")}
+      ${k.keys_set ? "Log in to see your profile and funds." : "Add your Kite API key and secret to connect."}</p>
+      ${k.keys_set ? `<a class="btn primary" href="/kite/login">Log in to Kite</a>` : ""}</div>`;
+  }
+
+  if (p) {
+    const initials = (p.name || p.user_id || "?").split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
+    html += `<div class="block">
+      <h2>Profile</h2>
+      <div class="acct-id"><div class="avatar" aria-hidden="true">${esc(initials)}</div>
+        <div><b>${esc(p.name)}</b><span>Client ID ${esc(p.user_id)}, ${esc(p.broker)}</span></div></div>
+      <dl class="kv">
+        ${row("Email", esc(p.email || "—"))}
+        ${p.user_type ? row("Account type", esc(p.user_type)) : ""}
+        ${row("Exchanges", chips(p.exchanges))}
+        ${row("Products", chips(p.products))}
+        ${row("Order types", chips(p.order_types))}
+      </dl></div>`;
+  }
+
+  const segName = { equity: "Equity and F&O funds", commodity: "Commodity funds" };
+  Object.entries(f).forEach(([seg, s]) => {
+    const opt = (label, v) => (Number(v) ? row(label, inr(v)) : "");
+    html += `<div class="block">
+      <div class="funds-head"><h2>${segName[seg] || seg}</h2>${s.enabled === false ? "<span>Not enabled</span>" : ""}</div>
+      <div class="muted">Available to trade</div>
+      <div class="funds-net ${Number(s.net) < 0 ? "neg" : ""}">${inr(s.net)}</div>
+      <dl class="kv">
+        ${row("Cash", inr(s.cash))}
+        ${row("Opening balance", inr(s.opening_balance))}
+        ${row("Margin in use", inr(s.used))}
+        ${opt("SPAN margin", s.span)}${opt("Exposure margin", s.exposure)}${opt("Option premium paid", s.option_premium)}
+        ${opt("Added today", s.payin)}${opt("Collateral", s.collateral)}
+        ${opt("Booked P&L today", s.m2m_realised)}${opt("Open P&L", s.m2m_unrealised)}
+      </dl></div>`;
+  });
+  if (k.connected && !Object.keys(f).length) {
+    html += `<div class="block"><h2>Funds</h2><p class="muted">${esc(b.funds_error || "Funds aren't available right now.")}</p></div>`;
+  }
+
+  const savedAt = k.token_saved_at
+    ? new Date(k.token_saved_at * 1000).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) + " IST"
+    : "Not yet";
+  html += `<div class="block">
+    <h2>Kite connection</h2>
+    <dl class="kv">
+      ${row("Status", k.connected ? `<span class="pos">Connected</span>` : `<span class="neg">Not connected</span>`)}
+      ${row("Last Kite login", esc(savedAt))}
+      ${row("Contracts", a.live_instruments ? "Real Zerodha contracts" : "Simulated")}
+      ${row("Prices", a.live_prices ? `<span class="pos">Live from Zerodha</span>` : "Simulated (needs the Kite Connect plan)")}
+    </dl>
+    ${k.keys_set ? `<p style="margin:14px 0 0"><a class="btn quiet" href="/kite/login">Log in to Kite again</a></p>` : ""}
+  </div>`;
+
+  html += `<div class="block">
+    <h2>Agent settings</h2>
+    <dl class="kv">
+      ${row("Trading mode", a.mode === "live" ? `<span class="neg">Live: real orders</span>` : `<span class="pos">Paper: no real orders</span>`)}
+      ${row("Daily loss limit", inr(a.daily_max_loss))}
+      ${row("Most open positions", esc(a.max_open_positions))}
+      ${row("Largest single live order", Number(a.max_order_value) ? inr(a.max_order_value) : "No limit")}
+    </dl>
+    <p class="muted" style="margin:14px 0 0">These come from the host's settings and change only when it is redeployed.</p>
+  </div>`;
+  return html;
+}
+
 initCharts();
+showView();
+tickClock();
+setInterval(tickClock, 15000);
 loadMeta();
 refresh();
 refreshCharts();

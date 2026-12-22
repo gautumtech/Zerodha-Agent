@@ -3,252 +3,376 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Zerodha Trading Agent</title>
+  <title>Trading Agent</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@500;600;700&family=Red+Hat+Text:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/style.css" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
-  <header>
-    <div class="brand">⚡ Zerodha Trading Agent</div>
-    <div class="header-badges">
-      <div class="data-badge" id="dataBadge"></div>
-      <div class="market-badge" id="marketBadge"></div>
+<div class="shell">
+
+  <!-- ============================== SIDEBAR ============================== -->
+  <aside class="side">
+    <div class="side-brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span>Trading Agent</span>
+    </div>
+    <nav class="side-nav" id="nav" aria-label="Sections">
+      <a href="#overview" data-view="overview">Overview</a>
+      <a href="#strategies" data-view="strategies">Option strategies <span class="count" id="navStratCount"></span></a>
+      <a href="#trades" data-view="trades">Single trades <span class="count" id="navSetupCount"></span></a>
+      <a href="#history" data-view="history">Trade history</a>
+      <a href="#activity" data-view="activity">Activity</a>
+      <a href="#account" data-view="account">Account</a>
+    </nav>
+    <div class="side-foot">
       <div class="mode" id="modeBadge">…</div>
+      <div class="data-badge" id="dataBadge"></div>
       <!--LOGOUT-->
     </div>
-  </header>
-  <div class="market-banner" id="marketBanner" hidden></div>
+  </aside>
 
-  <section class="summary" id="summary">
-    <div class="card"><span class="label">Status</span><span class="value" id="statusVal">—</span></div>
-    <div class="card"><span class="label">Realised P&L</span><span class="value" id="realisedVal">—</span></div>
-    <div class="card"><span class="label">Open P&L</span><span class="value" id="openVal">—</span></div>
-    <div class="card"><span class="label">Total P&L</span><span class="value" id="totalVal">—</span></div>
-    <div class="card"><span class="label">Open positions</span><span class="value" id="posVal">—</span></div>
-  </section>
+  <div class="main">
+    <!-- ============================== TOP BAR ============================ -->
+    <header class="desk">
+      <div class="agent-state" id="agentState">
+        <span class="state-dot" aria-hidden="true"></span>
+        <span class="state-label">Agent</span>
+        <b id="statusVal">—</b>
+      </div>
+      <div class="desk-controls">
+        <button id="btnStart" class="btn go">Start</button>
+        <button id="btnPause" class="btn hold">Pause</button>
+        <button id="btnKill" class="btn kill" title="Cancel all pending orders and close every open position now">Kill switch</button>
+        <button id="btnReset" class="btn quiet" hidden>Reset kill switch</button>
+      </div>
+      <div class="desk-right">
+        <div class="desk-today">Today <b id="deskTotal">—</b></div>
+        <div class="market-badge" id="marketBadge"></div>
+        <div class="clock" id="clockIST" title="India Standard Time">—</div>
+      </div>
+    </header>
+    <div class="market-banner" id="marketBanner" hidden></div>
+    <div class="kill-hint" id="killHint"></div>
 
-  <section class="controls">
-    <button id="btnStart" class="btn green">▶ Start</button>
-    <button id="btnPause" class="btn amber">⏸ Pause</button>
-    <button id="btnKill" class="btn red">⛔ KILL SWITCH</button>
-    <button id="btnReset" class="btn grey">Reset kill</button>
-    <span class="hint" id="killHint"></span>
-  </section>
+    <main class="views">
 
-  <main>
-    <section class="panel">
-      <h2>Charts</h2>
-      <div class="charts">
-        <div class="chart-box">
-          <div class="chart-head"><h3>P&amp;L over time (equity curve)</h3></div>
-          <canvas id="equityChart" height="150"></canvas>
+      <!-- ============================== OVERVIEW ========================== -->
+      <section class="view" id="view-overview" data-title="Overview">
+        <div class="today">
+          <div class="today-total">
+            <span>Today's P&amp;L</span>
+            <b id="totalVal">—</b>
+          </div>
+          <dl class="today-split">
+            <div><dt>Booked</dt><dd id="realisedVal">—</dd></div>
+            <div><dt>Open</dt><dd id="openVal">—</dd></div>
+            <div><dt>Positions</dt><dd id="posVal">—</dd></div>
+          </dl>
         </div>
-        <div class="chart-box">
-          <div class="chart-head">
-            <h3>Trade chart (candlesticks)</h3>
-            <div class="chart-controls">
-              <select id="chartSetupSel"><option value="">— pick a setup —</option></select>
-              <select id="chartLevelsSel" title="Which price levels to draw">
-                <option value="all">Levels: all</option>
-                <option value="entry">Entry only</option>
-                <option value="sl">Stop-loss only</option>
-                <option value="target">Target only</option>
-                <option value="entry,target">Entry + Target</option>
-                <option value="entry,sl">Entry + SL</option>
-                <option value="sl,target">SL + Target</option>
-                <option value="none">None</option>
-              </select>
+
+        <div class="rail-wrap">
+          <div class="rail-head">
+            <h2>Trading day</h2>
+            <span class="rail-note" id="railNote"></span>
+          </div>
+          <div class="rail" id="sessionRail" aria-label="Trading session timeline"></div>
+        </div>
+
+        <div class="ov-grid">
+          <div class="block">
+            <div class="block-head"><h2>P&amp;L through the day</h2></div>
+            <div class="chart-frame"><canvas id="equityChart" data-empty="The P&amp;L line starts once the agent is running."></canvas></div>
+          </div>
+          <div class="block">
+            <div class="block-head">
+              <h2>Running now</h2>
+              <a class="link" href="#strategies">All strategies</a>
             </div>
-          </div>
-          <div id="priceChart" style="height:230px"></div>
-          <div class="legend">
-            <span><i class="sw up"></i>up candle</span>
-            <span><i class="sw down"></i>down candle</span>
-            <span><i class="sw entry"></i>entry level</span>
-            <span><i class="sw sl"></i>stop-loss</span>
-            <span><i class="sw tgt"></i>target</span>
-            <span>▲ entry&nbsp;&nbsp;▼ exit</span>
+            <ul class="running" id="ovRunning"></ul>
           </div>
         </div>
-        <div class="chart-box" style="grid-column:1 / -1">
-          <div class="chart-head">
-            <h3>Strategy basket P&amp;L (with target / max-loss bands)</h3>
-            <select id="chartStratSel"><option value="">— pick a strategy —</option></select>
+
+        <div class="block">
+          <div class="block-head">
+            <h2>Latest activity</h2>
+            <a class="link" href="#activity">Full log</a>
           </div>
-          <canvas id="stratPnlChart" height="110"></canvas>
+          <ul class="activity-mini" id="ovActivity"></ul>
+        </div>
+      </section>
+
+      <!-- ============================== STRATEGIES ======================== -->
+      <section class="view" id="view-strategies" data-title="Option strategies" hidden>
+        <div class="view-head">
+          <div>
+            <h1>Option strategies</h1>
+            <p class="lede">Multi-leg baskets that enter together and exit on combined profit, loss or time.</p>
+          </div>
+          <button class="btn primary" type="button" data-toggle="stratComposer">New strategy</button>
+        </div>
+
+        <details class="composer" id="stratComposer">
+          <summary class="sr-only">New strategy form</summary>
+          <div class="composer-body">
+            <p class="note">
+              <b>Calendar straddle</b> sells this week's straddle and buys a later one at the same strike (4 legs).
+              <b>Short straddle</b> sells a call and a put at the same strike and expiry (2 legs). Its risk is unlimited, so set a max loss.
+            </p>
+            <form id="stratForm" class="form-grid">
+              <fieldset>
+                <legend>Contract</legend>
+                <label>Strategy
+                  <select name="kind" id="stratKind">
+                    <option value="calendar_straddle">Calendar straddle (4 legs)</option>
+                    <option value="short_straddle">Short straddle (2 legs)</option>
+                  </select>
+                </label>
+                <label>Name<input name="name" placeholder="Named for you if blank" /></label>
+                <label>Exchange
+                  <select name="exchange" id="stratExchange">
+                    <option value="NFO">NFO: NSE F&amp;O</option>
+                    <option value="BFO">BFO: BSE F&amp;O</option>
+                    <option value="CDS">CDS: NSE currency</option>
+                    <option value="BCD">BCD: BSE currency (no live contracts)</option>
+                    <option value="MCX">MCX: commodities</option>
+                  </select>
+                </label>
+                <label>Underlying
+                  <select name="underlying" id="stratUnderlying"></select>
+                </label>
+                <label>Strike <span id="spotHint" class="spot-hint"></span>
+                  <select id="stratStrike"></select>
+                </label>
+                <label><span id="stratNearLbl">Near expiry (SELL)</span>
+                  <select id="stratNearExp"></select>
+                </label>
+                <label id="stratFarWrap">Far expiry (BUY)
+                  <select id="stratFarExp"></select>
+                </label>
+              </fieldset>
+              <fieldset>
+                <legend>Size and order</legend>
+                <label>Lots<input name="lots" type="number" step="1" value="1" /></label>
+                <label>Lot size<input name="lot_size" type="number" step="1" value="75" title="Contract multiplier, e.g. NIFTY 75, BANKNIFTY 35, USDINR 1000" /></label>
+                <label>Product
+                  <select name="product"><option>NRML</option><option>MIS</option></select>
+                </label>
+                <label>Order type
+                  <select name="order_type"><option>MARKET</option><option>LIMIT</option></select>
+                </label>
+              </fieldset>
+              <fieldset>
+                <legend>When to exit</legend>
+                <label>Take profit at (₹, 0 = off)<input name="target_profit" type="number" step="1" value="0" /></label>
+                <label>Stop at loss of (₹, 0 = off)<input name="max_loss" type="number" step="1" value="0" /></label>
+                <label>Enter at (IST, optional)<input name="entry_time" type="time" title="Enter the basket at or after this time, e.g. 14:00" /></label>
+                <label>Square off at (IST, optional)<input name="square_off_time" type="time" title="Close every leg at or after this time, e.g. 15:20" /></label>
+                <label>Square off on date (optional)<input name="square_off_date" type="date" /></label>
+              </fieldset>
+              <input type="hidden" name="near_call" /><input type="hidden" name="near_put" />
+              <input type="hidden" name="far_call" /><input type="hidden" name="far_put" />
+              <div id="stratLegsPreview" class="legs-preview"></div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary">Add strategy</button>
+                <div id="stratMsg" class="form-msg" role="status"></div>
+              </div>
+            </form>
+          </div>
+        </details>
+
+        <div class="block flush">
+          <div class="table-wrap">
+            <table id="stratTable">
+              <thead>
+                <tr><th>Strategy</th><th>Legs</th><th class="num">P&amp;L</th><th><span class="sr-only">Actions</span></th></tr>
+              </thead>
+              <tbody id="stratBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="block">
+          <div class="block-head">
+            <h2>Strategy charts</h2>
+            <select id="chartStratSel" aria-label="Strategy to chart"><option value="">Pick a strategy</option></select>
+          </div>
+          <h3 class="sub">Basket P&amp;L, with take-profit and stop bands</h3>
+          <div class="chart-frame short"><canvas id="stratPnlChart" data-empty="P&amp;L is recorded while the basket is open."></canvas></div>
           <div class="legend">
             <span><i class="sw price"></i>net P&amp;L</span>
-            <span><i class="sw tgt"></i>target profit</span>
-            <span><i class="sw sl"></i>max loss</span>
+            <span><i class="sw tgt"></i>take profit</span>
+            <span><i class="sw sl"></i>stop loss</span>
             <span><i class="sw dotin"></i>entry</span>
             <span><i class="sw dotout"></i>exit</span>
           </div>
           <div id="stratDetail" class="strat-detail"></div>
-        </div>
-        <div class="chart-box" style="grid-column:1 / -1">
-          <div class="chart-head">
-            <h3>Strategy legs — P&amp;L per leg</h3>
-            <span class="note" style="margin:0">Uses the strategy picked above</span>
-          </div>
-          <canvas id="stratLegChart" height="110"></canvas>
+
+          <h3 class="sub">P&amp;L of each leg</h3>
+          <div class="chart-frame short"><canvas id="stratLegChart" data-empty="Leg P&amp;L is recorded while the basket is open."></canvas></div>
           <div id="stratLegLegend" class="legend"></div>
-        </div>
-        <div class="chart-box" style="grid-column:1 / -1">
-          <div class="chart-head">
-            <h3>Option candlesticks — per leg</h3>
-            <span class="note" style="margin:0">Uses the strategy picked above · green up / red down · dashed line = entry</span>
-          </div>
+
+          <h3 class="sub">Price of each leg (dashed line is the entry price)</h3>
           <div id="legCandles" class="leg-candles"></div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="panel">
-      <h2>Add a setup</h2>
-      <form id="setupForm" class="setup-form">
-        <label>Name<input name="name" placeholder="My NIFTY breakout" /></label>
-        <label>Exchange
-          <select name="exchange" id="exchangeSel"></select>
-        </label>
-        <label>Trading symbol<input name="tradingsymbol" placeholder="INFY / NIFTY24DECFUT" required /></label>
-        <label>Direction
-          <select name="direction"><option>LONG</option><option>SHORT</option></select>
-        </label>
-        <label>Entry condition
-          <select name="entry_condition">
-            <option value="ABOVE">Price rises to / above entry</option>
-            <option value="BELOW">Price falls to / below entry</option>
-          </select>
-        </label>
-        <label>Entry price<input name="entry_price" type="number" step="0.05" required /></label>
-        <label>Quantity<input name="quantity" type="number" step="1" required /></label>
-        <label>Product
-          <select name="product" id="productSel"></select>
-        </label>
-        <label>Order type
-          <select name="order_type" id="orderTypeSel"></select>
-        </label>
-        <label>Stop-loss price<input name="stoploss" type="number" step="0.05" required /></label>
-        <label>Target price<input name="target" type="number" step="0.05" required /></label>
-        <label>Trailing SL (points, 0=off)<input name="trailing_sl_points" type="number" step="0.05" value="0" /></label>
-        <button type="submit" class="btn blue">Add setup</button>
-      </form>
-      <div id="formMsg" class="form-msg"></div>
-    </section>
+      <!-- ============================== SINGLE TRADES ===================== -->
+      <section class="view" id="view-trades" data-title="Single trades" hidden>
+        <div class="view-head">
+          <div>
+            <h1>Single trades</h1>
+            <p class="lede">One instrument, entered at your price, with its own stop-loss and target.</p>
+          </div>
+          <button class="btn primary" type="button" data-toggle="setupComposer">New trade</button>
+        </div>
 
-    <section class="panel">
-      <h2>Setups &amp; positions</h2>
-      <div class="table-wrap">
-        <table id="setupsTable">
-          <thead>
-            <tr>
-              <th>Name</th><th>Symbol</th><th>Dir</th><th>Entry</th><th>LTP</th>
-              <th>SL</th><th>Target</th><th>Qty</th><th>Status</th><th>P&L</th><th></th>
-            </tr>
-          </thead>
-          <tbody id="setupsBody"></tbody>
-        </table>
-      </div>
-    </section>
+        <details class="composer" id="setupComposer">
+          <summary class="sr-only">New trade form</summary>
+          <div class="composer-body">
+            <form id="setupForm" class="form-grid">
+              <fieldset>
+                <legend>Instrument</legend>
+                <label>Name<input name="name" placeholder="NIFTY breakout" /></label>
+                <label>Exchange
+                  <select name="exchange" id="exchangeSel"></select>
+                </label>
+                <label>Trading symbol<input name="tradingsymbol" placeholder="INFY or NIFTY26DECFUT" required /></label>
+                <label>Direction
+                  <select name="direction"><option value="LONG">Buy (long)</option><option value="SHORT">Sell (short)</option></select>
+                </label>
+              </fieldset>
+              <fieldset>
+                <legend>Entry</legend>
+                <label>Enter when price
+                  <select name="entry_condition">
+                    <option value="ABOVE">rises to or above entry</option>
+                    <option value="BELOW">falls to or below entry</option>
+                  </select>
+                </label>
+                <label>Entry price<input name="entry_price" type="number" step="0.05" required /></label>
+                <label>Quantity<input name="quantity" type="number" step="1" required /></label>
+                <label>Product
+                  <select name="product" id="productSel"></select>
+                </label>
+                <label>Order type
+                  <select name="order_type" id="orderTypeSel"></select>
+                </label>
+              </fieldset>
+              <fieldset>
+                <legend>Exit</legend>
+                <label>Stop-loss price<input name="stoploss" type="number" step="0.05" required /></label>
+                <label>Target price<input name="target" type="number" step="0.05" required /></label>
+                <label>Trailing stop (points, 0 = off)<input name="trailing_sl_points" type="number" step="0.05" value="0" /></label>
+              </fieldset>
+              <div class="form-actions">
+                <button type="submit" class="btn primary">Add trade</button>
+                <div id="formMsg" class="form-msg" role="status"></div>
+              </div>
+            </form>
+          </div>
+        </details>
 
-    <section class="panel">
-      <h2>Options strategies</h2>
-      <p class="note">
-        <b>Calendar straddle</b>: sell the near-expiry straddle, buy the far-expiry straddle (same strike, 4 legs).
-        <b>Short straddle</b>: sell CE + PE at the same strike and expiry (2 legs; unlimited risk — use a max loss).
-        Leg symbols are built from your strike/expiry picks. The basket enters together and exits on
-        net target / max loss / square-off time or date (combined P&amp;L).
-      </p>
-      <form id="stratForm" class="setup-form">
-        <label>Strategy
-          <select name="kind" id="stratKind">
-            <option value="calendar_straddle">Calendar straddle (4 legs)</option>
-            <option value="short_straddle">Short straddle (2 legs)</option>
-          </select>
-        </label>
-        <label>Name<input name="name" placeholder="auto-named if blank" /></label>
-        <label>Exchange
-          <select name="exchange" id="stratExchange">
-            <option value="NFO">NFO — NSE F&amp;O</option>
-            <option value="BFO">BFO — BSE F&amp;O</option>
-            <option value="CDS">CDS — NSE currency</option>
-            <option value="BCD">BCD — BSE currency (no live contracts)</option>
-            <option value="MCX">MCX — commodities</option>
-          </select>
-        </label>
-        <label>Underlying
-          <select name="underlying" id="stratUnderlying"></select>
-        </label>
-        <label>Strike <span id="spotHint" class="spot-hint"></span>
-          <select id="stratStrike"></select>
-        </label>
-        <label><span id="stratNearLbl">Near expiry (SELL)</span>
-          <select id="stratNearExp"></select>
-        </label>
-        <label id="stratFarWrap">Far expiry (BUY)
-          <select id="stratFarExp"></select>
-        </label>
-        <label>Product
-          <select name="product"><option>NRML</option><option>MIS</option></select>
-        </label>
-        <label>Lots<input name="lots" type="number" step="1" value="1" /></label>
-        <label>Lot size<input name="lot_size" type="number" step="1" value="75" title="Contract multiplier, e.g. NIFTY=75, BANKNIFTY=35" /></label>
-        <label>Order type
-          <select name="order_type"><option>MARKET</option><option>LIMIT</option></select>
-        </label>
-        <label>Target profit (₹, 0=off)<input name="target_profit" type="number" step="1" value="0" /></label>
-        <label>Max loss (₹, 0=off)<input name="max_loss" type="number" step="1" value="0" /></label>
-        <label>Auto-entry time IST (optional)<input name="entry_time" type="time" title="Enter the basket at/after this time of day, e.g. 14:00" /></label>
-        <label>Square-off time IST (optional)<input name="square_off_time" type="time" title="Force-close at/after this time of day, e.g. 15:20" /></label>
-        <label>Square-off date (optional)<input name="square_off_date" type="date" /></label>
-        <input type="hidden" name="near_call" /><input type="hidden" name="near_put" />
-        <input type="hidden" name="far_call" /><input type="hidden" name="far_put" />
-        <div id="stratLegsPreview" class="legs-preview"></div>
-        <button type="submit" class="btn blue">Add strategy</button>
-      </form>
-      <div id="stratMsg" class="form-msg"></div>
+        <div class="block flush">
+          <div class="table-wrap">
+            <table id="setupsTable">
+              <thead>
+                <tr>
+                  <th>Name</th><th>Symbol</th><th>Side</th><th class="num">Entry</th><th class="num">LTP</th>
+                  <th class="num">Stop</th><th class="num">Target</th><th class="num">Qty</th><th>Status</th><th class="num">P&amp;L</th><th></th>
+                </tr>
+              </thead>
+              <tbody id="setupsBody"></tbody>
+            </table>
+          </div>
+        </div>
 
-      <div class="table-wrap" style="margin-top:14px">
-        <table id="stratTable">
-          <thead>
-            <tr><th>Name</th><th>Legs</th><th>Net cost</th><th>Exit rules</th><th>Status</th><th>Net P&L</th><th></th></tr>
-          </thead>
-          <tbody id="stratBody"></tbody>
-        </table>
-      </div>
-    </section>
+        <div class="block">
+          <div class="block-head">
+            <h2>Price chart</h2>
+            <div class="chart-controls">
+              <select id="chartSetupSel" aria-label="Trade to chart"><option value="">Pick a trade</option></select>
+              <select id="chartLevelsSel" aria-label="Price levels to draw">
+                <option value="all">Show all levels</option>
+                <option value="entry">Entry only</option>
+                <option value="sl">Stop-loss only</option>
+                <option value="target">Target only</option>
+                <option value="entry,target">Entry and target</option>
+                <option value="entry,sl">Entry and stop-loss</option>
+                <option value="sl,target">Stop-loss and target</option>
+                <option value="none">No levels</option>
+              </select>
+            </div>
+          </div>
+          <div id="priceChart" class="lc-frame"></div>
+          <div class="legend">
+            <span><i class="sw up"></i>up candle</span>
+            <span><i class="sw down"></i>down candle</span>
+            <span><i class="sw entry"></i>entry</span>
+            <span><i class="sw sl"></i>stop-loss</span>
+            <span><i class="sw tgt"></i>target</span>
+            <span>▲ entered&nbsp;&nbsp;▼ exited</span>
+          </div>
+        </div>
+      </section>
 
-    <section class="panel">
-      <div class="chart-head">
-        <h2>Trade history</h2>
-        <span id="tradeStats" class="trade-stats"></span>
-      </div>
-      <div class="note">Every completed trade (setups and strategy baskets), newest first. Saved to
-        <code>data/trades.json</code> — survives restarts. Reset does not clear it.</div>
-      <div class="table-wrap">
-        <table id="tradesTable" class="trades-table">
-          <thead><tr>
-            <th>Exit time</th><th>Name</th><th>Instrument</th><th>Side</th><th>Qty</th>
-            <th>Entry</th><th>Exit</th><th>Reason</th><th class="num">P&amp;L</th>
-            <th class="num">Charges</th><th class="num">Net</th>
-          </tr></thead>
-          <tbody><tr><td colspan="11" class="empty">No trades yet.</td></tr></tbody>
-        </table>
-      </div>
-    </section>
+      <!-- ============================== HISTORY =========================== -->
+      <section class="view" id="view-history" data-title="Trade history" hidden>
+        <div class="view-head">
+          <div>
+            <h1>Trade history</h1>
+            <p class="lede">Every completed trade and basket, newest first, after Zerodha charges.</p>
+          </div>
+        </div>
+        <div class="trade-stats" id="tradeStats"></div>
+        <div class="block flush">
+          <div class="table-wrap">
+            <table id="tradesTable" class="trades-table">
+              <thead><tr>
+                <th>Closed</th><th>Name</th><th>Instrument</th><th>Side</th><th class="num">Qty</th>
+                <th class="num">Entry</th><th class="num">Exit</th><th>Reason</th><th class="num">P&amp;L</th>
+                <th class="num">Charges</th><th class="num">Net</th>
+              </tr></thead>
+              <tbody><tr><td colspan="11" class="empty">No completed trades yet.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
 
-    <section class="panel">
-      <h2>Activity log</h2>
-      <div id="events" class="events"></div>
-    </section>
-  </main>
+      <!-- ============================== ACTIVITY ========================== -->
+      <section class="view" id="view-activity" data-title="Activity" hidden>
+        <div class="view-head">
+          <div>
+            <h1>Activity</h1>
+            <p class="lede">What the agent did and why, most recent first.</p>
+          </div>
+        </div>
+        <div class="block flush"><div id="events" class="events"></div></div>
+      </section>
 
-  <footer>
-    Paper mode uses simulated prices — no real orders, no API key needed. Switch to live
-    only after testing. This tool can lose real money; you are responsible for every trade.
-  </footer>
+      <!-- ============================== ACCOUNT =========================== -->
+      <section class="view" id="view-account" data-title="Account" hidden>
+        <div class="view-head">
+          <div>
+            <h1>Account</h1>
+            <p class="lede">Your Zerodha profile, funds and how the agent is set up.</p>
+          </div>
+          <button class="btn quiet" type="button" id="acctRefresh">Refresh</button>
+        </div>
+        <div id="acctBody" class="acct"></div>
+        <p class="disclaimer">
+          Paper mode trades on real or simulated prices without sending orders. In live mode every order
+          is real money, and you are responsible for each one.
+        </p>
+      </section>
 
-  <script src="/static/app.js"></script>
+    </main>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
 </body>
 </html>
