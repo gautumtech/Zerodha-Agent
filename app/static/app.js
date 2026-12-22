@@ -387,7 +387,8 @@ function render(state) {
     const closed = st.status === "CLOSED";
     const markPx = (l) => Number((closed && l.exit_price > 0 ? l.exit_price : l.last_price) || 0);
     const legPnl = (l) => {
-      const e = Number(l.entry_price || 0), p = markPx(l), q = Number(l.quantity || 0);
+      // currency/commodity quantities are in lots: each lot is worth `multiplier` per point
+      const e = Number(l.entry_price || 0), p = markPx(l), q = Number(l.quantity || 0) * Number(l.multiplier || 1);
       if (!e || !p) return null;
       return l.action === "SELL" ? (e - p) * q : (p - e) * q;
     };
@@ -405,7 +406,7 @@ function render(state) {
         <td>${esc(c.expiry || "—")}</td>
         <td class="num">${strike}</td>
         <td class="ctr">${typeTag}</td>
-        <td class="num">${l.quantity != null ? l.quantity : "—"}</td>
+        <td class="num"${Number(l.multiplier) > 1 ? ` title="Each lot moves ₹${Number(l.multiplier).toLocaleString("en-IN")} per 1-point price change"` : ""}>${l.quantity == null ? "—" : Number(l.multiplier) > 1 ? `${l.quantity} lot${l.quantity > 1 ? "s" : ""}` : l.quantity}</td>
         <td class="num">${ent}</td>
         <td class="num">${ltp}</td>
         <td class="num">${pnl}</td>

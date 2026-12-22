@@ -51,6 +51,7 @@ class Setup:
     entry_condition: str = EntryCondition.ABOVE.value
     entry_price: float = 0.0
     quantity: int = 0
+    multiplier: float = 1.0               # rupees per 1-point move per unit (CDS/MCX: per lot)
     product: str = "MIS"
     order_type: str = "MARKET"
     stoploss: float = 0.0                 # absolute price
@@ -77,6 +78,11 @@ class Setup:
     updated_at: float = field(default_factory=time.time)
 
     # ---- helpers ----
+    @property
+    def units(self) -> float:
+        """Quantity in rupee terms: P&L = price move x units (CDS/MCX: lots x multiplier)."""
+        return self.quantity * float(self.multiplier or 1.0)
+
     def to_dict(self) -> dict:
         return asdict(self)
 

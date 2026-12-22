@@ -14,6 +14,8 @@ import logging
 import zlib
 from typing import Dict, List, Optional, Tuple
 
+from . import contracts
+
 log = logging.getLogger("instruments")
 
 # underlying -> (strike step, rough base strike) used only to synthesize a
@@ -70,6 +72,7 @@ class InstrumentResolver:
         self._cache: Dict[Tuple[str, str], int] = {}
         self._ticks: Dict[Tuple[str, str], float] = {}   # (exch, symbol) -> tick size
         self._lots: Dict[Tuple[str, str], int] = {}      # (exch, symbol) -> lot size
+        self._names: Dict[Tuple[str, str], str] = {}     # (exch, symbol) -> underlying name
         # option records for building a chain: exch -> list of dicts
         self._options: Dict[str, List[dict]] = {}
         # futures for "spot" lookup on currency/commodity: exch -> name -> [(expiry, symbol)]
@@ -85,6 +88,8 @@ class InstrumentResolver:
                     for inst in self.kite.instruments(exch):
                         key = (exch, inst["tradingsymbol"].upper())
                         self._cache[key] = int(inst["instrument_token"])
+                        if inst.get("name"):
+                            self._names[key] = str(inst["name"]).upper()
                         try:
                             lot = int(inst.get("lot_size") or 0)
                             if lot > 0:
@@ -127,6 +132,18 @@ class InstrumentResolver:
         # across restarts. Kept well above real token ranges to avoid clashes.
         raw = f"{exchange}:{tradingsymbol}".upper().encode()
         return 900_000_000 + (zlib.crc32(raw) % 90_000_000)
+
+    def underlying_name(self, exchange: str, tradingsymbol: str) -> str:
+        if self.kite is not None:
+            self._load_live()
+            name = self._names.get((exchange.upper(), tradingsymbol.upper()))
+            if name:
+                return name
+        return contracts.underlying_from_symbol(tradingsymbol)
+
+    def multiplier(self, exchange: str, tradingsymbol: str):
+        """Rupees per 1-point move per unit of order quantity (None = unknown)."""
+        return contracts.multiplier(exchange, self.underlying_name(exchange, tradingsymbol))
 
     def lot_size(self, exchange: str, tradingsymbol: str) -> int:
         """Exchange lot size of a contract (0 if unknown, e.g. cash equity)."""

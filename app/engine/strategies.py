@@ -57,6 +57,7 @@ class Leg:
     entry_price: float = 0.0
     last_price: float = 0.0
     exit_price: float = 0.0
+    multiplier: float = 1.0       # rupees per 1-point move per unit of quantity (CDS/MCX: per lot)
     exit_filled: int = 0          # quantity already closed (a partial square-off is resumed, never repeated)
     exit_value: float = 0.0       # sum of qty x price of those closing fills
     entry_order_id: str = ""
@@ -64,7 +65,13 @@ class Leg:
 
     @property
     def quantity(self) -> int:
+        """Order quantity as Kite expects it (units on NSE/BSE, lots on CDS/MCX)."""
         return int(self.lots) * int(self.lot_size)
+
+    @property
+    def units(self) -> float:
+        """Quantity in rupee terms: P&L = price move x units."""
+        return self.quantity * float(self.multiplier or 1.0)
 
     def leg_pnl(self, price: Optional[float] = None) -> float:
         # A leg with an exit price is closed: its P&L is fixed at the exit,
@@ -76,8 +83,8 @@ class Leg:
         if self.entry_price <= 0 or px <= 0:
             return 0.0
         if self.action == LegAction.BUY.value:
-            return (px - self.entry_price) * self.quantity
-        return (self.entry_price - px) * self.quantity
+            return (px - self.entry_price) * self.units
+        return (self.entry_price - px) * self.units
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -142,9 +149,9 @@ class Strategy:
         cost = 0.0
         for l in self.legs:
             if l.action == LegAction.BUY.value:
-                cost += l.entry_price * l.quantity
+                cost += l.entry_price * l.units
             else:
-                cost -= l.entry_price * l.quantity
+                cost -= l.entry_price * l.units
         self.entry_cost = round(cost, 2)
         return self.entry_cost
 

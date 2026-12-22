@@ -357,6 +357,11 @@ class TradingEngine:
             self.ticker.seed_price(setup.instrument_token, setup.entry_price)
             self.ticker.subscribe([setup.instrument_token])
 
+    def _unknown_contract_msg(self, exchange: str, tradingsymbol: str) -> str:
+        name = self.resolver.underlying_name(exchange, tradingsymbol)
+        return (f"The contract size of {name} on {exchange} isn't in the agent's table yet, so its "
+                f"P&L and stop levels can't be worked out correctly. Ask for {name} to be added.")
+
     def add_setup(self, setup: Setup) -> tuple[bool, str]:
         err = setup.validate()
         if err:
@@ -365,6 +370,10 @@ class TradingEngine:
         if token is None:
             return False, f"Could not find {setup.exchange}:{setup.tradingsymbol}. Check the symbol."
         setup.instrument_token = token
+        mult = self.resolver.multiplier(setup.exchange, setup.tradingsymbol)
+        if mult is None:
+            return False, self._unknown_contract_msg(setup.exchange, setup.tradingsymbol)
+        setup.multiplier = mult
         lot = self.resolver.lot_size(setup.exchange, setup.tradingsymbol)
         if lot > 1 and setup.quantity % lot:
             return False, (f"Quantity must be a whole number of lots. {setup.tradingsymbol} trades "
@@ -443,6 +452,10 @@ class TradingEngine:
             if real_lot and leg.lot_size != real_lot:
                 corrected.append(f"{leg.tradingsymbol} {leg.lot_size}->{real_lot}")
                 leg.lot_size = real_lot
+            mult = self.resolver.multiplier(leg.exchange, leg.tradingsymbol)
+            if mult is None:
+                return False, self._unknown_contract_msg(leg.exchange, leg.tradingsymbol)
+            leg.multiplier = mult
         if corrected:
             self._log_event("INFO", f"'{strat.name}': lot size set from the contract list "
                                     f"({', '.join(corrected)}).")
@@ -800,9 +813,9 @@ class TradingEngine:
     def _update_unrealised(self, s: Setup, ltp: float) -> None:
         if s.status == Status.ENTERED.value and s.avg_entry_price > 0:
             if s.direction == Direction.LONG.value:
-                s.pnl = round((ltp - s.avg_entry_price) * s.quantity, 2)
+                s.pnl = round((ltp - s.avg_entry_price) * s.units, 2)
             else:
-                s.pnl = round((s.avg_entry_price - ltp) * s.quantity, 2)
+                s.pnl = round((s.avg_entry_price - ltp) * s.units, 2)
 
     def _maybe_enter(self, s: Setup, ltp: float) -> None:
         cond = s.entry_condition
@@ -939,9 +952,9 @@ class TradingEngine:
         s.native_exits = False
 
         if s.direction == Direction.LONG.value:
-            pnl = (fill_price - s.avg_entry_price) * s.quantity
+            pnl = (fill_price - s.avg_entry_price) * s.units
         else:
-            pnl = (s.avg_entry_price - fill_price) * s.quantity
+            pnl = (s.avg_entry_price - fill_price) * s.units
         s.status = Status.CLOSED.value
         s.exit_price = round(fill_price, 2)
         s.exit_order_id = order_id
@@ -1027,9 +1040,9 @@ class TradingEngine:
                                reason: str, txn: str) -> None:
         res = OrderResult(ok=True, order_id=order_id, avg_price=exit_price)
         if s.direction == Direction.LONG.value:
-            pnl = (exit_price - s.avg_entry_price) * s.quantity
+            pnl = (exit_price - s.avg_entry_price) * s.units
         else:
-            pnl = (s.avg_entry_price - exit_price) * s.quantity
+            pnl = (s.avg_entry_price - exit_price) * s.units
 
         s.status = Status.CLOSED.value
         s.exit_price = round(exit_price, 2)
@@ -1206,8 +1219,8 @@ class TradingEngine:
             exit_px = l.exit_price if l.exit_price > 0 else l.last_price
             legs.append({
                 "action": l.action,
-                "entry_value": (l.entry_price or 0) * l.quantity,
-                "exit_value": (exit_px or 0) * l.quantity,
+                "entry_value": (l.entry_price or 0) * l.units,
+                "exit_value": (exit_px or 0) * l.units,
             })
         exch = st.legs[0].exchange if st.legs else "NFO"
         return charges_mod.strategy_roundtrip(legs, exchange=exch)
@@ -1228,8 +1241,8 @@ class TradingEngine:
         exit_side = "SELL" if entry_side == "BUY" else "BUY"
         exit_px = s.exit_price if s.exit_price > 0 else s.last_price
         fills = [
-            {"side": entry_side, "value": (s.avg_entry_price or 0) * s.quantity},
-            {"side": exit_side, "value": (exit_px or 0) * s.quantity},
+            {"side": entry_side, "value": (s.avg_entry_price or 0) * s.units},
+            {"side": exit_side, "value": (exit_px or 0) * s.units},
         ]
         return charges_mod.estimate(fills, segment=seg, exchange=s.exchange)
 
