@@ -244,9 +244,11 @@ $("#stratBody").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-act]");
   if (!btn) return;
   const id = btn.dataset.id, act = btn.dataset.act;
+  if (act === "edit") { editStrategy(id); return; }
   if (act === "delete") {
     if (!confirm("Delete this strategy?")) return;
-    await api(`/api/strategies/${id}`, { method: "DELETE" });
+    const { ok, body } = await api(`/api/strategies/${id}`, { method: "DELETE" });
+    if (!ok && body.message) alert(body.message);
   } else if (act === "close") {
     if (!confirm("Square off ALL legs of this strategy now at market?")) return;
     await api(`/api/strategies/${id}/close`, { method: "POST" });
@@ -444,8 +446,11 @@ function render(state) {
     const exitCell = exits.length ? exits.map((x) => `<li>${x}</li>`).join("") : `<li class="muted">Only when you close it</li>`;
     const closeBtn = st.status === "ENTERED"
       ? `<button class="btn small amber" data-act="close" data-id="${st.id}">Square off now</button>` : "";
-    const delBtn = st.status === "ENTERED"
+    const delBtn = st.status === "ENTERED" || st.busy
       ? "" : `<button class="btn small grey" data-act="delete" data-id="${st.id}">Delete</button>`;
+    // editable only while nothing has traded: waiting, and no order in flight
+    const editBtn = st.status === "PENDING" && !st.busy
+      ? `<button class="btn small blue" data-act="edit" data-id="${st.id}">Edit</button>` : "";
     const cost = st.entry_cost ? (st.entry_cost >= 0 ? `Paid ${money(st.entry_cost).replace("+", "₹")}` : `Received ${money(-st.entry_cost).replace("+", "₹")}`) : "—";
     return `<tr class="st-row">
       <td class="st-main">
@@ -462,7 +467,7 @@ function render(state) {
         <b class="pnl ${pnlClass(st.pnl)}">${money(st.pnl)}</b>
         <div class="muted">${cost}</div>
       </td>
-      <td class="st-actions">${closeBtn}${delBtn}</td>
+      <td class="st-actions">${editBtn}${closeBtn}${delBtn}</td>
     </tr>`;
   }).join("");
   $("#stratBody").innerHTML = srows || `<tr><td colspan="4" class="empty">No strategies yet. Use <b>New strategy</b> to set one up.</td></tr>`;
@@ -518,10 +523,14 @@ function parseOptionSymbol(sym) {
   return { name: s, expiry: "", strike: "", type: "" };
 }
 
+let editLinkDone = false;
 async function refresh() {
   try {
     const { body } = await api("/api/state");
     render(body);
+    // "#edit/<id>" opens the editor for that strategy once state has loaded
+    const m = !editLinkDone && location.hash.match(/^#edit\/([0-9a-f]+)$/i);
+    if (m) { editLinkDone = true; editStrategy(m[1]); }
     // charts follow the most relevant item until you pick one yourself:
     // an open one first, then one waiting to enter, then the newest
     const rank = (x) => ({ ENTERED: 0, PENDING: 1 }[x.status] ?? 2);
@@ -1159,9 +1168,11 @@ $("#watchTradeForm").addEventListener("submit", async (e) => {
 // ============================ STOCK BASKETS ============================ //
 // A basket = several watchlist stocks traded together as one strategy.
 function basketRowHTML(sel) {
-  const opts = watchRows.map((r) => {
-    const key = `${r.exchange}:${r.symbol}`;
-    return `<option value="${esc(key)}"${key === sel ? " selected" : ""}>${esc(r.symbol)} (${esc(r.exchange)})</option>`;
+  const choices = watchRows.map((r) => [r.exchange, r.symbol]);
+  if (sel && !choices.some(([e, s]) => `${e}:${s}` === sel)) choices.unshift(sel.split(":"));
+  const opts = choices.map(([ex, sym]) => {
+    const key = `${ex}:${sym}`;
+    return `<option value="${esc(key)}"${key === sel ? " selected" : ""}>${esc(sym)} (${esc(ex)})</option>`;
   }).join("");
   return `<tr>
     <td><select class="b-stock" aria-label="Stock">${opts}</select></td>
@@ -1191,7 +1202,7 @@ $("#basketRows").addEventListener("click", (e) => {
 });
 $("#basketForm").addEventListener("input", syncBasket);
 $("#basketComposer").addEventListener("toggle", () => {
-  if (!$("#basketComposer").open) return;
+  if (!$("#basketComposer").open) { if ($("#basketForm").dataset.editId) resetBasketEditor(); return; }
   if (!watchRows.length) {
     $("#basketMsg").textContent = "Add stocks to your watchlist first, then build a basket from them.";
     $("#basketMsg").className = "form-msg err";
@@ -1241,13 +1252,97 @@ $("#basketForm").addEventListener("submit", async (e) => {
     target_profit: parseFloat(f.target_profit.value || 0), max_loss: parseFloat(f.max_loss.value || 0),
     stocks: legs.map((l) => ({ exchange: l.exchange, symbol: l.symbol, side: l.side, qty: l.qty })),
   };
-  const { ok, body } = await api("/api/strategies", { method: "POST", body: JSON.stringify(payload) });
-  if (!ok) { msg.textContent = body.message || "The basket wasn't added."; msg.className = "form-msg err"; return; }
-  msg.textContent = "Basket added. It runs when you press Start, and shows under Strategies.";
+  const editId = f.dataset.editId;
+  const { ok, body } = editId
+    ? await api(`/api/strategies/${editId}`, { method: "PUT", body: JSON.stringify(payload) })
+    : await api("/api/strategies", { method: "POST", body: JSON.stringify(payload) });
+  if (!ok) { msg.textContent = body.message || (editId ? "Changes weren't saved." : "The basket wasn't added."); msg.className = "form-msg err"; return; }
+  msg.textContent = editId ? "Changes saved." : "Basket added. It runs when you press Start, and shows under Strategies.";
   msg.className = "form-msg ok";
-  f.reset(); $("#basketRows").innerHTML = "";
+  resetBasketEditor();
   refresh();
   setTimeout(() => { $("#basketComposer").open = false; msg.textContent = ""; }, 2500);
+});
+
+// ---- editing a strategy that hasn't traded yet ----
+function findStrategy(id) { return ((lastState && lastState.strategies) || []).find((s) => s.id === id); }
+
+async function editStrategy(id) {
+  const st = findStrategy(id);
+  if (!st) return;
+  if (st.status !== "PENDING" || st.busy) { alert("This strategy has already started trading, so it can't be edited."); return; }
+  if (st.kind === "stock_basket") {
+    if (currentView() !== "watchlist") location.hash = "#watchlist";
+    await loadWatchlist();
+    openBasketEditor(st);
+    return;
+  }
+  // option strategy: size and rules (contracts stay the same)
+  const f = $("#editForm"), d = $("#editDialog");
+  f.dataset.id = id;
+  f.name.value = st.name || "";
+  f.lots.value = (st.legs[0] && st.legs[0].lots) || 1;
+  f.target_profit.value = st.target_profit || 0;
+  f.max_loss.value = st.max_loss || 0;
+  f.entry_time.value = st.entry_time || "";
+  f.square_off_time.value = st.square_off_time || "";
+  f.square_off_date.value = st.square_off_date || "";
+  const lot = (st.legs[0] && st.legs[0].lot_size) || 1;
+  $("#editTitle").textContent = `Edit ${st.name}`;
+  $("#editNote").textContent = `Contracts stay the same (${(st.legs || []).map((l) => l.tradingsymbol).join(", ")}). `
+    + `One lot is ${lot} per leg. To change the strike or expiry, delete this strategy and add a new one.`;
+  $("#editMsg").textContent = "";
+  d.showModal();
+  f.lots.focus();
+}
+$("#editCancel").addEventListener("click", () => $("#editDialog").close());
+$("#editForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target, msg = $("#editMsg");
+  const body = { name: f.name.value, lots: parseInt(f.lots.value, 10) || 0,
+    target_profit: parseFloat(f.target_profit.value || 0), max_loss: parseFloat(f.max_loss.value || 0),
+    entry_time: f.entry_time.value, square_off_time: f.square_off_time.value, square_off_date: f.square_off_date.value };
+  const { ok, body: r } = await api(`/api/strategies/${f.dataset.id}`, { method: "PUT", body: JSON.stringify(body) });
+  if (!ok) { msg.textContent = r.message || "Changes weren't saved."; msg.className = "form-msg err"; return; }
+  $("#editDialog").close();
+  refresh();
+});
+
+// stock basket: reuse the builder, filled with the basket's stocks and rules
+function openBasketEditor(st) {
+  const f = $("#basketForm");
+  f.dataset.editId = st.id;
+  $("#basketTitle").textContent = `Edit ${st.name}`;
+  $("#basketSubmit").textContent = "Save changes";
+  $("#basketCancelEdit").hidden = false;
+  f.name.value = st.name || "";
+  f.product.value = (st.legs[0] && st.legs[0].product) || "MIS";
+  f.entry_time.value = st.entry_time || "";
+  f.target_profit.value = st.target_profit || 0;
+  f.max_loss.value = st.max_loss || 0;
+  f.square_off_time.value = st.square_off_time || "";
+  $("#basketRows").innerHTML = (st.legs || []).map((l) => basketRowHTML(`${l.exchange}:${l.tradingsymbol}`)).join("");
+  [...$("#basketRows").querySelectorAll("tr")].forEach((tr, i) => {
+    tr.querySelector(".b-side").value = st.legs[i].action;
+    tr.querySelector(".b-qty").value = st.legs[i].quantity;
+  });
+  $("#basketMsg").textContent = "";
+  $("#basketComposer").open = true;
+  syncBasket();
+  $("#basketComposer").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function resetBasketEditor() {
+  const f = $("#basketForm");
+  delete f.dataset.editId;
+  $("#basketTitle").textContent = "New basket";
+  $("#basketSubmit").textContent = "Add basket";
+  $("#basketCancelEdit").hidden = true;
+  f.reset(); $("#basketRows").innerHTML = "";
+}
+$("#basketCancelEdit").addEventListener("click", () => { resetBasketEditor(); $("#basketComposer").open = false; });
+$("#basketList").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-basket-edit]");
+  if (btn) editStrategy(btn.dataset.basketEdit);
 });
 
 // list of stock baskets on the watchlist page
@@ -1258,7 +1353,9 @@ function renderBaskets(state) {
   el.innerHTML = baskets.length ? baskets.map((b) => {
     const legs = (b.legs || []).map((l) => `${l.action === "BUY" ? "Buy" : "Sell"} ${l.quantity} ${l.tradingsymbol}`).join(", ");
     const open = b.status === "ENTERED";
-    return `<li><span class="r-name">${esc(b.name)} <span class="badge ${b.busy ? "busy" : b.status}">${b.busy ? "Placing orders…" : statusLabel(b.status)}</span></span>
+    const edit = b.status === "PENDING" && !b.busy
+      ? ` <button type="button" class="btn small blue" data-basket-edit="${b.id}">Edit</button>` : "";
+    return `<li><span class="r-name">${esc(b.name)} <span class="badge ${b.busy ? "busy" : b.status}">${b.busy ? "Placing orders…" : statusLabel(b.status)}</span>${edit}</span>
       <span class="r-pnl ${open || b.status === "CLOSED" ? pnlClass(b.pnl) : "muted"}">${open || b.status === "CLOSED" ? money(b.pnl) : "—"}</span>
       <span class="r-meta">${esc(legs)}</span></li>`;
   }).join("") : `<li class="empty-note">No baskets yet. Press New basket to group stocks from your watchlist.</li>`;

@@ -146,6 +146,7 @@
         <details class="composer" id="basketComposer">
           <summary class="sr-only">New basket form</summary>
           <div class="composer-body">
+            <div class="trade-head"><h2 id="basketTitle">New basket</h2></div>
             <form id="basketForm" class="form-grid">
               <fieldset>
                 <legend>Basket</legend>
@@ -172,7 +173,8 @@
               <p class="trade-summary" id="basketSummary"></p>
               <div id="basketCapital" class="capital" aria-live="polite"></div>
               <div class="form-actions">
-                <button type="submit" class="btn primary">Add basket</button>
+                <button type="submit" class="btn primary" id="basketSubmit">Add basket</button>
+                <button type="button" class="btn quiet" id="basketCancelEdit" hidden>Cancel editing</button>
                 <div id="basketMsg" class="form-msg" role="status"></div>
               </div>
             </form>
@@ -504,6 +506,29 @@
     </main>
   </div>
 </div>
+
+<!-- edit an option strategy that hasn't traded yet -->
+<dialog id="editDialog" class="edit-dialog" aria-labelledby="editTitle">
+  <form id="editForm" method="dialog" class="form-grid">
+    <div class="trade-head"><h2 id="editTitle">Edit strategy</h2></div>
+    <p class="muted edit-note" id="editNote"></p>
+    <fieldset>
+      <legend>Size and rules</legend>
+      <label>Name<input name="name" /></label>
+      <label>Lots<input name="lots" type="number" min="1" step="1" /></label>
+      <label>Take profit at (₹, 0 = off)<input name="target_profit" type="number" step="1" min="0" /></label>
+      <label>Stop at loss of (₹, 0 = off)<input name="max_loss" type="number" step="1" min="0" /></label>
+      <label>Enter at (IST, optional)<input name="entry_time" type="time" /></label>
+      <label>Square off at (IST, optional)<input name="square_off_time" type="time" /></label>
+      <label>Square off on date (optional)<input name="square_off_date" type="date" /></label>
+    </fieldset>
+    <div class="form-actions">
+      <button type="submit" class="btn primary" value="save">Save changes</button>
+      <button type="button" class="btn quiet" id="editCancel">Cancel</button>
+      <div id="editMsg" class="form-msg" role="status"></div>
+    </div>
+  </form>
+</dialog>
 
 <script src="/static/app.js"></script>
 </body>

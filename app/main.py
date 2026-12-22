@@ -659,6 +659,14 @@ async def api_add_strategy(request: Request) -> JSONResponse:
     return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
 
 
+@app.put("/api/strategies/{strat_id}")
+async def api_update_strategy(strat_id: str, request: Request) -> JSONResponse:
+    """Edit a strategy that hasn't traded yet."""
+    body = await request.json()
+    ok, msg = ENGINE.update_strategy(strat_id, body)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
 @app.delete("/api/strategies/{strat_id}")
 def api_delete_strategy(strat_id: str) -> JSONResponse:
     ok, msg = ENGINE.remove_strategy(strat_id)

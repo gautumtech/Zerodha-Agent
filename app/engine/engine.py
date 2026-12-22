@@ -492,15 +492,17 @@ class TradingEngine:
                 self.ticker.seed_price(leg.instrument_token, 100.0)
                 self.ticker.subscribe([leg.instrument_token])
 
-    def add_strategy(self, strat: Strategy) -> tuple[bool, str]:
+    def _prepare_legs(self, strat: Strategy) -> str:
+        """Validate a strategy and fill each leg's token, real lot size and
+        contract multiplier. Returns an error message, or '' when ready."""
         err = strat.validate()
         if err:
-            return False, err
+            return err
         corrected = []
         for leg in strat.legs:
             token = self.resolver.resolve(leg.exchange, leg.tradingsymbol)
             if token is None:
-                return False, f"Could not find {leg.exchange}:{leg.tradingsymbol}. Check the symbol."
+                return f"Could not find {leg.exchange}:{leg.tradingsymbol}. Check the symbol."
             leg.instrument_token = token
             # Use the contract's real exchange lot size: a quantity that isn't a
             # whole number of lots is rejected by the exchange.
@@ -510,17 +512,97 @@ class TradingEngine:
                 leg.lot_size = real_lot
             mult = self.resolver.multiplier(leg.exchange, leg.tradingsymbol)
             if mult is None:
-                return False, self._unknown_contract_msg(leg.exchange, leg.tradingsymbol)
+                return self._unknown_contract_msg(leg.exchange, leg.tradingsymbol)
             leg.multiplier = mult
         if corrected:
             self._log_event("INFO", f"'{strat.name}': lot size set from the contract list "
                                     f"({', '.join(corrected)}).")
+        return ""
+
+    def add_strategy(self, strat: Strategy) -> tuple[bool, str]:
+        err = self._prepare_legs(strat)
+        if err:
+            return False, err
         with self._lock:
             self._register_strategy(strat)
             self._persist_strategies()
         self._log_event("STRAT_ADDED", f"Added strategy '{strat.name}' "
                                        f"({strat.kind}, {len(strat.legs)} legs)")
         return True, strat.id
+
+    def _unregister_strategy_tokens(self, st: Strategy) -> None:
+        for idx, leg in enumerate(st.legs):
+            lst = self._strat_by_token.get(leg.instrument_token, [])
+            self._strat_by_token[leg.instrument_token] = [p for p in lst if p != (st.id, idx)]
+
+    def update_strategy(self, strat_id: str, body: dict) -> tuple[bool, str]:
+        """Edit a strategy that hasn't traded yet (status Waiting, no order in
+        flight). Stock baskets can change their stocks too; option strategies
+        keep their contracts and can change size and rules."""
+        from .strategies import build_stock_basket
+        with self._lock:
+            st = self._strategies.get(strat_id)
+            if not st:
+                return False, "Strategy not found."
+            if st.id in self._busy or st.status != StrategyStatus.PENDING.value:
+                return False, ("This strategy has already started trading, so it can't be edited. "
+                               "Square it off or delete it, then add a new one.")
+            snapshot = st.to_dict()
+
+        if st.kind == "stock_basket" and "stocks" in body:
+            # anything not sent keeps its current value (name, rules, product)
+            merged = {k: snapshot.get(k) for k in ("name", "target_profit", "max_loss", "entry_time",
+                                                    "square_off_time", "square_off_date")}
+            merged["product"] = st.legs[0].product
+            merged.update({k: v for k, v in body.items() if v is not None})
+            cand = build_stock_basket(merged)
+            if not cand.legs:
+                return False, "Add at least one stock to the basket."
+            if any(l.lots <= 0 for l in cand.legs):
+                return False, "Every stock needs a quantity of at least 1."
+        else:
+            cand = Strategy.from_dict(snapshot)           # same contracts
+            if "lots" in body:
+                try:
+                    lots = int(float(body.get("lots") or 0))
+                except (TypeError, ValueError):
+                    return False, "Lots must be a whole number."
+                if lots <= 0:
+                    return False, "Lots must be at least 1."
+                for l in cand.legs:
+                    l.lots = lots
+        # shared rules
+        if (body.get("name") or "").strip():
+            cand.name = body["name"].strip()
+        for k in ("target_profit", "max_loss"):
+            if k in body:
+                try:
+                    setattr(cand, k, max(0.0, float(body.get(k) or 0)))
+                except (TypeError, ValueError):
+                    return False, f"{k.replace('_', ' ').capitalize()} must be an amount in rupees."
+        for k in ("entry_time", "square_off_time", "square_off_date"):
+            if k in body:
+                setattr(cand, k, (body.get(k) or "").strip())
+        if cand.kind == "stock_basket" and not (cand.target_profit or cand.max_loss
+                                                 or cand.square_off_time or cand.square_off_date):
+            return False, "Set at least one way to exit: a take profit, a stop loss or a square-off time."
+        err = self._prepare_legs(cand)
+        if err:
+            return False, err
+
+        with self._lock:
+            st = self._strategies.get(strat_id)
+            if not st or st.id in self._busy or st.status != StrategyStatus.PENDING.value:
+                return False, "This strategy started trading while you were editing, so the changes weren't saved."
+            cand.id, cand.created_at, cand.enabled = st.id, st.created_at, st.enabled
+            cand.status, cand.message, cand.exit_reason = StrategyStatus.PENDING.value, "", ""
+            cand.pnl, cand.entry_cost = 0.0, 0.0
+            cand.touch()
+            self._unregister_strategy_tokens(st)
+            self._register_strategy(cand)
+            self._persist_strategies()
+        self._log_event("INFO", f"Edited strategy '{cand.name}' ({len(cand.legs)} legs).")
+        return True, "Saved."
 
     def remove_strategy(self, strat_id: str) -> tuple[bool, str]:
         with self._lock:
@@ -529,9 +611,9 @@ class TradingEngine:
                 return False, "Strategy not found."
             if st.status == StrategyStatus.ENTERED.value:
                 return False, "Cannot delete a strategy with an open position. Close it first."
-            for idx, leg in enumerate(st.legs):
-                lst = self._strat_by_token.get(leg.instrument_token, [])
-                self._strat_by_token[leg.instrument_token] = [p for p in lst if p != (strat_id, idx)]
+            if st.id in self._busy:
+                return False, "Orders for this strategy are being placed right now. Try again in a moment."
+            self._unregister_strategy_tokens(st)
             self._strategies.pop(strat_id, None)
             self._persist_strategies()
         self._log_event("STRAT_REMOVED", f"Removed strategy '{st.name}'")
