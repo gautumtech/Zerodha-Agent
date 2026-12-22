@@ -79,6 +79,31 @@ async def _require_login(request: Request, call_next):
     return RedirectResponse(f"/login?next={quote(nxt)}", status_code=303)
 
 
+def _kite_login_needed() -> bool:
+    """True when today's Kite session hasn't been created yet.
+
+    Kite access tokens expire daily around 06:00 IST, so a token saved before
+    the most recent 06:00 IST is stale. Without API keys there is nothing to
+    log in to, so no redirect.
+    """
+    if not (SETTINGS.api_key and SETTINGS.api_secret):
+        return False
+    import datetime as _dt
+    import json as _json
+    from .config import token_file
+    from .market import hours
+    try:
+        with open(token_file(SETTINGS), "r", encoding="utf-8") as fh:
+            saved_at = float(_json.load(fh).get("saved_at") or 0)
+    except (OSError, ValueError):
+        return True                       # never logged in on this host
+    now = hours.now_ist()
+    cutoff = now.replace(hour=6, minute=0, second=0, microsecond=0)
+    if now < cutoff:
+        cutoff -= _dt.timedelta(days=1)
+    return saved_at < cutoff.timestamp()
+
+
 @app.get("/healthz")
 def healthz() -> JSONResponse:
     return JSONResponse({"ok": True})
@@ -111,6 +136,10 @@ async def login_submit(request: Request):
         log.warning("failed dashboard login from %s", ip)
         return RedirectResponse(f"/login?e=1&next={quote(nxt)}", status_code=303)
     auth.clear_failures(ip)
+    # First login of the day: go straight on to the Zerodha login so today's
+    # Kite token is created; the Kite callback then returns to the dashboard.
+    if nxt == "/" and _kite_login_needed():
+        nxt = "/kite/login"
     resp = RedirectResponse(nxt, status_code=303)
     resp.set_cookie(auth.COOKIE, auth.make_session(user), max_age=auth.SESSION_TTL,
                     httponly=True, samesite="lax", secure=SETTINGS.hosted, path="/")
