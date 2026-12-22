@@ -1,0 +1,8 @@
+# Never upload secrets or local data to Railway
+.env
+data/*.json
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
