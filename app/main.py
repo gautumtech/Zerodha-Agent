@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import logging
 import os
+from urllib.parse import parse_qs, quote
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import auth
 from .broker import kite_session
 from .broker.kite_broker import KiteBroker
 from .broker.paper_broker import PaperBroker
@@ -36,45 +38,89 @@ app = FastAPI(title="Zerodha Trading Agent")
 
 
 # --------------------------------------------------------------------------- #
-#  Dashboard login (HTTP Basic auth over HTTPS)
+#  Dashboard login (login page + signed session cookie)
 # --------------------------------------------------------------------------- #
 # Locally with no DASHBOARD_PASSWORD the dashboard stays open (as before).
 # When hosted, a password is mandatory: without one every page is refused, so a
 # public URL can never expose Start/Stop/order controls by accident.
-_OPEN_PATHS = {"/healthz"}
+_OPEN_PATHS = {"/healthz", "/login", "/logout"}
+
+
+def _client_ip(request: Request) -> str:
+    if SETTINGS.hosted:   # behind the host's proxy
+        # X-Real-IP is set by the proxy. In X-Forwarded-For only the LAST hop is
+        # proxy-added; earlier entries can be forged by the client.
+        real = request.headers.get("x-real-ip", "").strip()
+        if real:
+            return real
+        fwd = request.headers.get("x-forwarded-for", "")
+        if fwd:
+            return fwd.split(",")[-1].strip()
+    return request.client.host if request.client else "?"
 
 
 @app.middleware("http")
 async def _require_login(request: Request, call_next):
-    if request.url.path in _OPEN_PATHS:
+    path = request.url.path
+    if path in _OPEN_PATHS:
         return await call_next(request)
-    pwd = SETTINGS.dashboard_password
-    if not pwd:
+    if not auth.enabled():
         if SETTINGS.hosted:
             return HTMLResponse(
                 "<h3>Dashboard locked</h3><p>Set the <code>DASHBOARD_PASSWORD</code> "
                 "variable on the host, then redeploy.</p>", status_code=503)
         return await call_next(request)
-    import base64
-    import secrets
-    ok = False
-    auth = request.headers.get("authorization", "")
-    if auth.lower().startswith("basic "):
-        try:
-            user, _, given = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
-            ok = (secrets.compare_digest(user, SETTINGS.dashboard_user)
-                  and secrets.compare_digest(given, pwd))
-        except Exception:  # noqa: BLE001
-            ok = False
-    if not ok:
-        return HTMLResponse("Login required", status_code=401,
-                            headers={"WWW-Authenticate": 'Basic realm="Trading Agent", charset="UTF-8"'})
-    return await call_next(request)
+    if auth.valid_session(request.cookies.get(auth.COOKIE, "")):
+        return await call_next(request)
+    if path.startswith("/api/"):
+        return JSONResponse({"ok": False, "message": "login required"}, status_code=401)
+    nxt = path + (f"?{request.url.query}" if request.url.query else "")
+    return RedirectResponse(f"/login?next={quote(nxt)}", status_code=303)
 
 
 @app.get("/healthz")
 def healthz() -> JSONResponse:
     return JSONResponse({"ok": True})
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_form(request: Request, next: str = "/", e: str = "") -> HTMLResponse:
+    if not auth.enabled():
+        return RedirectResponse("/", status_code=303)
+    if auth.valid_session(request.cookies.get(auth.COOKIE, "")):
+        return RedirectResponse(auth.safe_next(next), status_code=303)
+    msg = {"1": "Wrong username or password.",
+           "locked": "Too many wrong attempts. Try again in 10 minutes."}.get(e, "")
+    return HTMLResponse(auth.login_page(msg, next), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/login")
+async def login_submit(request: Request):
+    if not auth.enabled():
+        return RedirectResponse("/", status_code=303)
+    form = parse_qs((await request.body()).decode("utf-8", "replace"))
+    user = (form.get("username") or [""])[0].strip()
+    pwd = (form.get("password") or [""])[0]
+    nxt = auth.safe_next((form.get("next") or ["/"])[0])
+    ip = _client_ip(request)
+    if auth.locked_out(ip):
+        return RedirectResponse(f"/login?e=locked&next={quote(nxt)}", status_code=303)
+    if not auth.check_credentials(user, pwd):
+        auth.record_failure(ip)
+        log.warning("failed dashboard login from %s", ip)
+        return RedirectResponse(f"/login?e=1&next={quote(nxt)}", status_code=303)
+    auth.clear_failures(ip)
+    resp = RedirectResponse(nxt, status_code=303)
+    resp.set_cookie(auth.COOKIE, auth.make_session(user), max_age=auth.SESSION_TTL,
+                    httponly=True, samesite="lax", secure=SETTINGS.hosted, path="/")
+    return resp
+
+
+@app.get("/logout")
+def logout() -> RedirectResponse:
+    resp = RedirectResponse("/login", status_code=303)
+    resp.delete_cookie(auth.COOKIE, path="/")
+    return resp
 
 # --------------------------------------------------------------------------- #
 #  Bootstrap: choose broker + feed based on mode and available credentials
@@ -183,6 +229,11 @@ def index() -> HTMLResponse:
         except OSError:
             v = 0
         html = html.replace(f'"/static/{asset}"', f'"/static/{asset}?v={v}"')
+    if auth.enabled():
+        user = SETTINGS.dashboard_user.replace("<", "&lt;").replace(">", "&gt;")
+        html = html.replace(
+            "<!--LOGOUT-->",
+            f'<span class="who">{user}</span><a class="btn small grey logout" href="/logout">Log out</a>')
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 

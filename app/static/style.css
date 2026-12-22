@@ -23,6 +23,8 @@ header {
   padding: 14px 22px; background: var(--panel); border-bottom: 1px solid var(--line);
 }
 .brand { font-size: 20px; font-weight: 700; }
+.who { color: var(--muted); font-size: 12px; margin-left: 4px; }
+.btn.logout { text-decoration: none; color: #fff; }
 .mode { padding: 5px 12px; border-radius: 20px; font-weight: 700; font-size: 13px; }
 .mode.paper { background: #1d3b2a; color: var(--green); border: 1px solid var(--green); }
 .mode.live { background: #3b1d1d; color: var(--red); border: 1px solid var(--red); }

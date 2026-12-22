@@ -7,6 +7,10 @@ async function api(path, opts = {}) {
     headers: { "Content-Type": "application/json" },
     ...opts,
   });
+  if (res.status === 401) {               // session expired / logged out elsewhere
+    location.href = "/login?next=" + encodeURIComponent(location.pathname);
+    return { ok: false, body: {} };
+  }
   let body = {};
   try { body = await res.json(); } catch (_) {}
   return { ok: res.ok, body };
