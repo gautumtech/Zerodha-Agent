@@ -368,7 +368,14 @@
                 <label>Exchange
                   <select name="exchange" id="exchangeSel"></select>
                 </label>
-                <label>Trading symbol<input name="tradingsymbol" placeholder="INFY or NIFTY26DECFUT" required /></label>
+                <label class="sym-field">Trading symbol
+                  <span class="search-wrap">
+                    <input name="tradingsymbol" id="symSearch" placeholder="Search, e.g. INFY or nifty 25700 ce" required
+                           autocomplete="off" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="symResults" />
+                    <ul id="symResults" class="search-results" role="listbox" hidden></ul>
+                  </span>
+                  <span class="sym-picked" id="symPicked"></span>
+                </label>
                 <label>Direction
                   <select name="direction"><option value="LONG">Buy (long)</option><option value="SHORT">Sell (short)</option></select>
                 </label>

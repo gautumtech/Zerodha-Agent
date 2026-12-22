@@ -291,6 +291,11 @@ select:hover, input:hover { border-color: #46505f; }
 }
 .search-results li { padding: 8px 10px; border-radius: 7px; cursor: pointer; display: flex; gap: 10px; align-items: baseline; }
 .search-results li b { min-width: 96px; font-weight: 600; }
+.sym-field .search-wrap { display: block; min-width: 0; max-width: none; }
+.sym-field .search-results { min-width: 420px; }
+.sym-field .search-results li { font-size: 13px; }
+.sym-picked { font-size: 12px; min-height: 1em; }
+.sym-picked.ok { color: var(--gain); }
 .search-results li.on, .search-results li:hover { background: var(--raise); }
 .w-sym { font: 600 14.5px var(--display); }
 .w-name { font-size: 12px; max-width: 320px; white-space: normal; }

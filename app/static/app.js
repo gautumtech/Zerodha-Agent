@@ -1361,6 +1361,68 @@ function renderBaskets(state) {
   }).join("") : `<li class="empty-note">No baskets yet. Press New basket to group stocks from your watchlist.</li>`;
 }
 
+// ======================= SEARCHABLE SYMBOL PICKER ======================= //
+// Reusable type-ahead: debounced search, arrow keys / Enter / Esc, mouse pick.
+function attachSearch({ input, list, search, row, pick }) {
+  let timer = null, items = [], idx = -1, picking = false;
+  const close = () => { list.hidden = true; input.setAttribute("aria-expanded", "false"); idx = -1; };
+  const paint = () => {
+    list.innerHTML = items.map((it, i) => `<li role="option" data-i="${i}" class="${i === idx ? "on" : ""}" aria-selected="${i === idx}">${row(it)}</li>`).join("");
+    list.hidden = !items.length;
+    input.setAttribute("aria-expanded", String(!list.hidden));
+  };
+  const choose = (it) => { picking = true; pick(it); picking = false; items = []; close(); };
+  input.addEventListener("input", () => {
+    if (picking) return;
+    clearTimeout(timer);
+    const q = input.value.trim();
+    if (q.length < 2) { items = []; close(); return; }
+    timer = setTimeout(async () => { items = await search(q); idx = items.length ? 0 : -1; paint(); }, 250);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (list.hidden) return;
+    if (e.key === "ArrowDown") { idx = Math.min(items.length - 1, idx + 1); paint(); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { idx = Math.max(0, idx - 1); paint(); e.preventDefault(); }
+    else if (e.key === "Enter" && idx >= 0) { choose(items[idx]); e.preventDefault(); }
+    else if (e.key === "Escape") close();
+  });
+  list.addEventListener("mousedown", (e) => {
+    const li = e.target.closest("li[data-i]");
+    if (li) { e.preventDefault(); choose(items[Number(li.dataset.i)]); }
+  });
+  input.addEventListener("blur", () => setTimeout(close, 150));
+  return { close };
+}
+
+// New trade form: trading symbol is searched in the chosen exchange and picked from the list
+(() => {
+  const f = $("#setupForm"), picked = $("#symPicked");
+  attachSearch({
+    input: $("#symSearch"), list: $("#symResults"),
+    search: async (q) => {
+      const { body } = await api(`/api/instruments/search?exchange=${encodeURIComponent(f.exchange.value)}&q=${encodeURIComponent(q)}`);
+      if (!(body.results || []).length) {
+        picked.textContent = body.message || `No match on ${f.exchange.value}. Check the exchange, or try fewer words.`;
+        picked.className = "sym-picked muted";
+      }
+      return body.results || [];
+    },
+    row: (it) => `<b>${esc(it.symbol)}</b> <span class="muted">${esc(it.label)}${it.lot > 1 ? `, lot ${it.lot}` : ""}</span>`,
+    pick: (it) => {
+      f.tradingsymbol.value = it.symbol;
+      picked.textContent = `${it.kind}: ${it.label}${it.lot > 1 ? `, trades in lots of ${it.lot}` : ""}`;
+      picked.className = "sym-picked ok";
+      if (it.lot > 1 && !(Number(f.quantity.value) > 0)) f.quantity.value = it.lot;
+      updateSetupLot(); updateSetupMargin();
+    },
+  });
+  // a different exchange means different contracts: start the search again
+  f.exchange.addEventListener("change", () => {
+    f.tradingsymbol.value = ""; picked.textContent = ""; $("#symResults").hidden = true;
+  });
+  $("#symSearch").addEventListener("input", () => { if (picked.classList.contains("ok")) { picked.textContent = ""; picked.className = "sym-picked"; } });
+})();
+
 // ============================ NAVIGATION ============================== //
 const VIEWS = ["overview", "watchlist", "strategies", "trades", "history", "activity", "account"];
 function currentView() {

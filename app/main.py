@@ -445,6 +445,16 @@ def api_stock_search(request: Request) -> JSONResponse:
     return JSONResponse({"results": ENGINE.resolver.search_stocks(q, exch)})
 
 
+@app.get("/api/instruments/search")
+def api_instrument_search(request: Request) -> JSONResponse:
+    """Trading-symbol search for any exchange (shares, futures, options)."""
+    q = request.query_params.get("q", "")
+    exch = request.query_params.get("exchange", "NSE")
+    if ENGINE.resolver.kite is None:
+        return JSONResponse({"results": [], "message": "Log in to Kite to search Zerodha's contracts."})
+    return JSONResponse({"results": ENGINE.resolver.search_instruments(q, exch)})
+
+
 @app.get("/api/watchlist")
 def api_watchlist() -> JSONResponse:
     rows = ENGINE.watch_items()

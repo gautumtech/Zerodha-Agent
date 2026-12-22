@@ -92,6 +92,9 @@ class InstrumentResolver:
         self._lots: Dict[Tuple[str, str], int] = {}      # (exch, symbol) -> lot size
         self._names: Dict[Tuple[str, str], str] = {}     # (exch, symbol) -> underlying name
         self._equities: List[Tuple[str, str, str]] = []  # (exch, symbol, company) for stock search
+        # every derivative contract, for the trading-symbol search:
+        # exch -> [(symbol, name, type, expiry_iso, strike, lot)]
+        self._contracts: Dict[str, List[tuple]] = {}
         # option records for building a chain: exch -> list of dicts
         self._options: Dict[str, List[dict]] = {}
         # futures for "spot" lookup on currency/commodity: exch -> name -> [(expiry, symbol)]
@@ -112,6 +115,13 @@ class InstrumentResolver:
                         if (exch in ("NSE", "BSE") and (inst.get("instrument_type") or "").upper() == "EQ"
                                 and inst.get("segment") in ("NSE", "BSE")):
                             self._equities.append((exch, key[1], str(inst.get("name") or "")))
+                        itype_s = (inst.get("instrument_type") or "").upper()
+                        if exch in ("NFO", "BFO", "MCX", "CDS", "BCD") and itype_s in ("FUT", "CE", "PE"):
+                            ex = inst.get("expiry")
+                            self._contracts.setdefault(exch, []).append((
+                                key[1], str(inst.get("name") or "").upper(), itype_s,
+                                ex.isoformat() if hasattr(ex, "isoformat") else str(ex or ""),
+                                float(inst.get("strike") or 0), int(inst.get("lot_size") or 0)))
                         try:
                             lot = int(inst.get("lot_size") or 0)
                             if lot > 0:
@@ -168,6 +178,48 @@ class InstrumentResolver:
         starts.sort(key=lambda e: (len(e[1]), e[1]))
         out = (starts + sorted(named, key=lambda e: e[1]))[:limit]
         return [{"exchange": e[0], "symbol": e[1], "name": _pretty_company(e[2])} for e in out]
+
+    def search_instruments(self, query: str, exchange: str = "NSE", limit: int = 15) -> List[dict]:
+        """Search any exchange by words, e.g. 'nifty 25700 ce' or 'crudeoil jan fut'.
+
+        Shares (NSE/BSE) match symbol or company. Contracts (NFO/BFO/MCX/CDS)
+        match every word against symbol, underlying, CE/PE/FUT, strike and
+        expiry month; expired contracts are left out, nearest expiry first.
+        """
+        exch = (exchange or "NSE").upper()
+        if exch in ("NSE", "BSE"):
+            return [dict(r, label=r["name"], kind="Share", lot=1) for r in self.search_stocks(query, exch, limit)]
+        words = [w for w in (query or "").upper().replace(",", " ").split() if w]
+        if not words or self.kite is None:
+            return []
+        self._load_live()
+        today = self._today_iso(exch)
+        months = {m: i + 1 for i, m in enumerate(_MONTHS)}
+        hits = []
+        for sym, name, itype, exp, strike, lot in self._contracts.get(exch, []):
+            if exp and exp[:10] < today:
+                continue
+            mon = _MONTHS[int(exp[5:7]) - 1] if len(exp) >= 7 else ""
+            strike_s = (str(int(strike)) if strike == int(strike) else str(strike)) if strike else ""
+            hay = f"{sym} {name} {itype} {mon} {strike_s}"
+            if all((w in hay) or (w in months and w == mon) for w in words):
+                # exact underlying name first (GOLD before GOLDPETAL), then prefix, then the rest
+                rank = 0 if name == words[0] else (1 if name.startswith(words[0]) or sym.startswith(words[0]) else 2)
+                hits.append((rank, exp, itype != "FUT", strike, sym, name, itype, lot))
+        hits.sort()
+        out = []
+        for _, exp, _, strike, sym, name, itype, lot in hits[:limit]:
+            when = ""
+            if len(exp) >= 10:
+                when = f"{int(exp[8:10])} {_MONTHS[int(exp[5:7]) - 1].title()} {exp[:4]}"
+            parts = [name, when]
+            if itype in ("CE", "PE"):
+                parts.append(f"{strike:,.4f}".rstrip("0").rstrip(".") + f" {itype}")
+            else:
+                parts.append("future")
+            out.append({"exchange": exch, "symbol": sym, "label": " ".join(p for p in parts if p),
+                        "kind": {"CE": "Call option", "PE": "Put option"}.get(itype, "Future"), "lot": lot})
+        return out
 
     def company_name(self, exchange: str, tradingsymbol: str) -> str:
         if self.kite is None:
