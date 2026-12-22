@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from urllib.parse import parse_qs, quote
 
 from fastapi import FastAPI, Request
@@ -212,6 +213,34 @@ def _bootstrap() -> TradingEngine:
 def _startup() -> None:
     global ENGINE
     ENGINE = _bootstrap()
+
+
+_RELOAD_LOCK = threading.Lock()
+
+
+def _reconnect_with_token(token: str) -> tuple:
+    """Swap in a fresh engine that uses a new daily Kite token, without
+    restarting the process (a self-exit was reported as a crash by the host
+    and not always restarted). Setups, strategies and trades are persisted,
+    so the new engine reloads them; it starts paused like after a restart."""
+    global ENGINE
+    with _RELOAD_LOCK:
+        SETTINGS.access_token = token
+        old = ENGINE
+        try:
+            old.shutdown()
+        except Exception:  # noqa: BLE001
+            log.exception("old engine shutdown failed; continuing")
+        try:
+            ENGINE = _bootstrap()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("re-bootstrap with new token failed")
+            ENGINE = old           # keep serving with the previous engine
+            return False, str(exc)
+        detail = (f"{'real' if ENGINE.live_instruments else 'simulated'} contracts, "
+                  f"{'LIVE' if ENGINE.live_prices else 'simulated'} prices")
+        log.info("Reconnected with new Kite token: %s", detail)
+        return True, detail
 
 
 # --------------------------------------------------------------------------- #
@@ -441,24 +470,15 @@ def kite_callback(request_token: str = "", status: str = "") -> HTMLResponse:
     try:
         token = kite_session.exchange_token(SETTINGS.api_key, SETTINGS.api_secret, request_token)
         kite_session.save_access_token(token)
-        if SETTINGS.hosted:
-            # Hosted: restart the process so it boots with the new token. The
-            # host's restart policy brings it straight back; setups, strategies
-            # and trades are reloaded from the data volume.
-            import threading
-            threading.Timer(1.5, lambda: os._exit(3)).start()
-            return HTMLResponse(
-                "<h3>Login successful. Access token saved.</h3>"
-                "<p>The agent is restarting to connect with today's token "
-                "(about 20&ndash;40 seconds). The engine comes back <b>paused</b>: "
-                "press <b>Start</b> on the dashboard afterwards.</p>"
-                '<p><a href="/">Back to dashboard</a></p>'
-                '<script>setTimeout(()=>location.href="/",30000)</script>'
-            )
+        ok, detail = _reconnect_with_token(token)
+        status = ("Connected with today's token: " + detail) if ok else (
+            "Token saved, but reconnecting failed (" + detail + "). Restart the agent.")
         return HTMLResponse(
             "<h3>Login successful. Access token saved.</h3>"
-            "<p>Restart the agent to connect the live feed, or keep running in paper mode.</p>"
+            f"<p>{status}</p>"
+            "<p>The engine is <b>paused</b> after reconnecting: press <b>Start</b> on the dashboard.</p>"
             '<p><a href="/">Back to dashboard</a></p>'
+            '<script>setTimeout(()=>location.href="/",4000)</script>'
         )
     except Exception as exc:  # noqa: BLE001
         return HTMLResponse(f"<h3>Token exchange failed:</h3><pre>{exc}</pre>", status_code=400)

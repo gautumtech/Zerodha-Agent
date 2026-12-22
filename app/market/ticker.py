@@ -94,17 +94,41 @@ class KiteLiveTicker:
         self._tokens.update(int(t) for t in tokens)
         if self._kws.is_connected():
             toks = list(self._tokens)
-            self._kws.subscribe(toks)
-            self._kws.set_mode(self._kws.MODE_LTP, toks)
+
+            def _do() -> None:
+                self._kws.subscribe(toks)
+                self._kws.set_mode(self._kws.MODE_LTP, toks)
+
+            # called from web-request threads; Twisted needs its own thread
+            from twisted.internet import reactor
+            reactor.callFromThread(_do)
+
+    @staticmethod
+    def _reactor_running() -> bool:
+        from twisted.internet import reactor
+        return bool(reactor.running)
 
     def start(self) -> None:
         # threaded=True runs the websocket in its own thread (non-blocking).
-        self._kws.connect(threaded=True)
+        # The Twisted reactor cannot be restarted, but kiteconnect reuses it if
+        # it is already running (e.g. after a same-process reconnect with a new
+        # daily token). Twisted is not thread-safe, so in that case the connect
+        # call must be scheduled onto the reactor thread.
+        if self._reactor_running():
+            from twisted.internet import reactor
+            reactor.callFromThread(self._kws.connect, threaded=True)
+        else:
+            self._kws.connect(threaded=True)
         log.info("KiteLiveTicker connecting...")
 
     def stop(self) -> None:
+        """Close this websocket but leave the reactor running for reuse."""
         try:
-            self._kws.close()
+            if self._reactor_running():
+                from twisted.internet import reactor
+                reactor.callFromThread(self._kws.close)
+            else:
+                self._kws.close()
         except Exception:  # noqa: BLE001
             pass
 

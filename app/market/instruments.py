@@ -130,21 +130,33 @@ class InstrumentResolver:
         if self.kite is None:
             return None
         self._load_live()
-        today = self._today_iso()
+        today = self._today_iso(exchange)
         rows = [r for r in self._futures.get(exchange.upper(), {}).get(name.upper(), [])
                 if r[0][:10] >= today]
         return min(rows)[1] if rows else None
 
-    @staticmethod
-    def _today_iso() -> str:
+    # Expiry-day trading ends earlier than "midnight": after this IST time a
+    # contract expiring today is dead and should not be offered.
+    _EXPIRY_CUTOFF = {"CDS": (12, 30), "BCD": (12, 30), "MCX": (23, 30)}
+    _DEFAULT_CUTOFF = (15, 30)          # NFO / BFO / equity
+
+    @classmethod
+    def _today_iso(cls, exchange: str = "") -> str:
+        """Earliest expiry (ISO date) still tradable on this exchange right now."""
+        import datetime as _d
         from . import hours
-        return hours.now_ist().date().isoformat()
+        now = hours.now_ist()
+        h, m = cls._EXPIRY_CUTOFF.get(exchange.upper(), cls._DEFAULT_CUTOFF)
+        day = now.date()
+        if (now.hour, now.minute) >= (h, m):
+            day = day + _d.timedelta(days=1)
+        return day.isoformat()
 
     def underlyings(self, exchange: str = "NFO") -> List[str]:
         """Names that have live (not yet expired) option contracts here."""
         if self.kite is not None:
             self._load_live()
-            today = self._today_iso()
+            today = self._today_iso(exchange)
             names = {o["name"] for o in self._options.get(exchange.upper(), [])
                      if o["name"] and (o["expiry"] or "")[:10] >= today}
             return sorted(names)
@@ -199,7 +211,7 @@ class InstrumentResolver:
             slot["ce" if o["type"] == "CE" else "pe"] = o["tradingsymbol"]
         # Drop contracts that have already expired — some exchange dumps
         # (notably BSE currency) still carry long-dead expiries.
-        today = self._today_iso()
+        today = self._today_iso(exchange)
         expiries = sorted(e for e in by_exp if e and e[:10] >= today)
         chain = {e: [by_exp[e][s] for s in sorted(by_exp[e])] for e in expiries}
         return {"underlying": underlying, "exchange": exchange,

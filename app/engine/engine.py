@@ -99,6 +99,21 @@ class TradingEngine:
         self._sampler_stop = threading.Event()
         threading.Thread(target=self._equity_loop, daemon=True).start()
 
+    def shutdown(self) -> None:
+        """Stop this engine's threads and price feed so a fresh engine can
+        replace it in the same process (used after the daily Kite login).
+        State is already persisted on every change, so nothing is lost."""
+        with self._lock:
+            self.running = False
+            self._persist()
+            self._persist_strategies()
+        self._sampler_stop.set()
+        self._recon_stop.set()
+        try:
+            self.ticker.stop()
+        except Exception:  # noqa: BLE001
+            log.exception("ticker stop failed during shutdown")
+
     # ------------------------------------------------------------------ #
     #  activity log
     # ------------------------------------------------------------------ #
