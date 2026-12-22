@@ -22,6 +22,7 @@
     </div>
     <nav class="side-nav" id="nav" aria-label="Sections">
       <a href="#overview" data-view="overview">Overview</a>
+      <a href="#watchlist" data-view="watchlist">Watchlist <span class="count" id="navWatchCount"></span></a>
       <a href="#strategies" data-view="strategies">Option strategies <span class="count" id="navStratCount"></span></a>
       <a href="#trades" data-view="trades">Single trades <span class="count" id="navSetupCount"></span></a>
       <a href="#history" data-view="history">Trade history</a>
@@ -103,6 +104,85 @@
           </div>
           <ul class="activity-mini" id="ovActivity"></ul>
         </div>
+      </section>
+
+      <!-- ============================== WATCHLIST ========================= -->
+      <section class="view" id="view-watchlist" data-title="Watchlist" hidden>
+        <div class="view-head">
+          <div>
+            <h1>Watchlist</h1>
+            <p class="lede">Stocks you follow, with live prices. Press Trade to give a stock its own entry, exit and quantity.</p>
+          </div>
+        </div>
+
+        <div class="watch-add">
+          <select id="watchExch" aria-label="Exchange"><option value="NSE">NSE</option><option value="BSE">BSE</option></select>
+          <div class="search-wrap">
+            <input id="watchSearch" type="search" placeholder="Add a stock: type a symbol or company, e.g. INFY or Reliance"
+                   autocomplete="off" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="watchResults" />
+            <ul id="watchResults" class="search-results" role="listbox" hidden></ul>
+          </div>
+          <div id="watchMsg" class="form-msg" role="status"></div>
+        </div>
+
+        <div class="block flush">
+          <div class="table-wrap">
+            <table id="watchTable">
+              <thead><tr><th>Stock</th><th class="num">Price</th><th class="num">Today</th><th>Your trades</th><th><span class="sr-only">Actions</span></th></tr></thead>
+              <tbody id="watchBody"><tr><td colspan="5" class="empty">Loading your watchlist…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <details class="composer" id="watchTrade">
+          <summary class="sr-only">Trade form</summary>
+          <div class="composer-body">
+            <div class="trade-head">
+              <h2 id="watchTradeTitle">Trade</h2>
+              <span class="muted" id="watchTradePrice"></span>
+            </div>
+            <form id="watchTradeForm" class="form-grid">
+              <input type="hidden" name="exchange" /><input type="hidden" name="tradingsymbol" />
+              <fieldset>
+                <legend>Order</legend>
+                <label>Buy or sell
+                  <select name="direction"><option value="LONG">Buy</option><option value="SHORT">Sell (short)</option></select>
+                </label>
+                <label>Quantity (shares)<input name="quantity" type="number" min="1" step="1" value="1" required /></label>
+                <label>Product
+                  <select name="product"><option value="MIS">Intraday (MIS)</option><option value="CNC">Delivery (CNC)</option></select>
+                </label>
+              </fieldset>
+              <fieldset>
+                <legend>When to enter</legend>
+                <label>Enter at (IST, optional)<input name="entry_time" type="time" title="Leave empty to enter as soon as the agent is running" /></label>
+                <label>Price condition
+                  <select name="entry_condition">
+                    <option value="ANY">None (market price)</option>
+                    <option value="ABOVE">When the price rises to</option>
+                    <option value="BELOW">When the price falls to</option>
+                  </select>
+                </label>
+                <label id="watchTriggerWrap" hidden>Trigger price<input name="entry_price" type="number" step="0.05" min="0" /></label>
+              </fieldset>
+              <fieldset>
+                <legend>When to exit</legend>
+                <label>Take profit at (₹, 0 = off)<input name="target_profit" type="number" step="1" min="0" value="0" /></label>
+                <label>Stop at loss of (₹, 0 = off)<input name="max_loss" type="number" step="1" min="0" value="0" /></label>
+                <label>Square off at (IST, optional)<input name="square_off_time" type="time" value="15:15" /></label>
+                <label>Target price (optional)<input name="target" type="number" step="0.05" min="0" /></label>
+                <label>Stop-loss price (optional)<input name="stoploss" type="number" step="0.05" min="0" /></label>
+              </fieldset>
+              <p class="trade-summary" id="watchTradeSummary"></p>
+              <div id="watchCapital" class="capital" aria-live="polite"></div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary">Add trade</button>
+                <button type="button" class="btn quiet" id="watchTradeCancel">Cancel</button>
+                <div id="watchTradeMsg" class="form-msg" role="status"></div>
+              </div>
+            </form>
+          </div>
+        </details>
       </section>
 
       <!-- ============================== STRATEGIES ======================== -->
@@ -252,9 +332,11 @@
                   <select name="entry_condition">
                     <option value="ABOVE">rises to or above entry</option>
                     <option value="BELOW">falls to or below entry</option>
+                    <option value="ANY">no condition, enter at market</option>
                   </select>
                 </label>
-                <label>Entry price<input name="entry_price" type="number" step="0.05" required /></label>
+                <label>Entry price<input name="entry_price" type="number" step="0.05" min="0" /></label>
+                <label>Enter at (IST, optional)<input name="entry_time" type="time" /></label>
                 <label>Quantity <span id="qtyHint" class="spot-hint"></span><input name="quantity" type="number" step="1" required /></label>
                 <label>Product
                   <select name="product" id="productSel"></select>
@@ -265,8 +347,11 @@
               </fieldset>
               <fieldset>
                 <legend>Exit</legend>
-                <label>Stop-loss price<input name="stoploss" type="number" step="0.05" required /></label>
-                <label>Target price<input name="target" type="number" step="0.05" required /></label>
+                <label>Stop-loss price (optional)<input name="stoploss" type="number" step="0.05" min="0" /></label>
+                <label>Target price (optional)<input name="target" type="number" step="0.05" min="0" /></label>
+                <label>Take profit at (₹, 0 = off)<input name="target_profit" type="number" step="1" min="0" value="0" /></label>
+                <label>Stop at loss of (₹, 0 = off)<input name="max_loss" type="number" step="1" min="0" value="0" /></label>
+                <label>Square off at (IST, optional)<input name="square_off_time" type="time" /></label>
                 <label>Trailing stop (points, 0 = off)<input name="trailing_sl_points" type="number" step="0.05" value="0" /></label>
               </fieldset>
               <div id="setupCapital" class="capital" aria-live="polite"></div>

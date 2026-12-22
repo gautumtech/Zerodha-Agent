@@ -50,7 +50,7 @@ $("#setupForm").addEventListener("submit", async (e) => {
   const fd = new FormData(e.target);
   const payload = {};
   for (const [k, v] of fd.entries()) payload[k] = v;
-  ["entry_price", "stoploss", "target", "trailing_sl_points"].forEach((k) => payload[k] = parseFloat(payload[k] || 0));
+  ["entry_price", "stoploss", "target", "trailing_sl_points", "target_profit", "max_loss"].forEach((k) => payload[k] = parseFloat(payload[k] || 0));
   payload.quantity = parseInt(payload.quantity || 0, 10);
 
   const { ok, body } = await api("/api/setups", { method: "POST", body: JSON.stringify(payload) });
@@ -364,13 +364,13 @@ function render(state) {
     const toggleBtn = `<button class="btn small ${enabled ? "blue" : "grey"}" data-act="toggle" data-id="${s.id}" data-enabled="${enabled}" title="${enabled ? "Armed: the agent will act on this trade. Click to disarm." : "Disarmed: the agent ignores this trade. Click to arm."}">${enabled ? "Armed" : "Disarmed"}</button>`;
     const side = s.direction === "SHORT" ? `<span class="tag sell">Sell</span>` : `<span class="tag buy">Buy</span>`;
     return `<tr>
-      <td>${esc(s.name)}</td>
+      <td>${esc(s.name)}${setupRules(s)}</td>
       <td class="sym">${esc(s.exchange)}:${esc(s.tradingsymbol)}</td>
       <td>${side}</td>
-      <td class="num">${s.entry_price}${s.status === "ENTERED" ? ` <small class="muted">filled ${s.avg_entry_price}</small>` : ""}</td>
+      <td class="num">${s.entry_condition === "ANY" ? `<span class="muted">market</span>` : s.entry_price}${s.status === "ENTERED" ? ` <small class="muted">filled ${s.avg_entry_price}</small>` : ""}</td>
       <td class="num">${s.last_price || "—"}</td>
-      <td class="num">${s.stoploss}</td>
-      <td class="num">${s.target}</td>
+      <td class="num">${s.stoploss || "—"}</td>
+      <td class="num">${s.target || "—"}</td>
       <td class="num">${s.quantity}</td>
       <td>${s.busy ? `<span class="badge busy">Placing order…</span>` : `<span class="badge ${s.status}">${statusLabel(s.status)}</span>`}${!s.busy && s.message && /incomplete|not filled|failed/i.test(s.message) ? `<div class="notice bad">${esc(s.message)}</div>` : ""}${s.exit_reason ? ` <small class="muted">${reasonLabel(s.exit_reason)}</small>` : ""}${s.native_exits ? ` <small class="muted" title="Stop-loss and target are resting on the exchange">on exchange</small>` : ""}</td>
       <td class="num pnl ${pnlClass(s.pnl)}">${money(s.pnl)}</td>
@@ -457,6 +457,16 @@ function render(state) {
   $("#events").innerHTML = ev || `<div class="evt muted">Nothing has happened yet. Activity appears here once the agent starts.</div>`;
 }
 
+// rules of a single trade in plain words (time and rupee limits)
+function setupRules(s) {
+  const r = [];
+  if (s.entry_time) r.push(`enters at ${s.entry_time}`);
+  if (s.target_profit) r.push(`take profit +₹${Number(s.target_profit).toLocaleString("en-IN")}`);
+  if (s.max_loss) r.push(`stop at −₹${Number(s.max_loss).toLocaleString("en-IN")}`);
+  if (s.square_off_time) r.push(`squares off at ${s.square_off_time}`);
+  return r.length ? `<div class="muted">${r.join(", ")}</div>` : "";
+}
+
 // ---- plain-language labels ----
 function kindLabel(k) {
   return { calendar_straddle: "Calendar straddle", short_straddle: "Short straddle", custom: "Custom basket" }[k] || k;
@@ -466,7 +476,7 @@ function statusLabel(s) {
 }
 function reasonLabel(r) {
   return { TARGET: "hit take-profit", MAXLOSS: "hit stop loss", STOPLOSS: "hit stop-loss", SL: "hit stop-loss",
-    SQUAREOFF: "squared off on schedule", MANUAL: "closed by you", KILL: "kill switch" }[r] || String(r).toLowerCase();
+    SQUAREOFF: "squared off on schedule", MANUAL: "closed by you", KILL: "kill switch", EXPIRED: "didn't enter in time" }[r] || String(r).toLowerCase();
 }
 function eventLabel(k) {
   return { START: "Started", PAUSE: "Paused", ENTRY: "Entered", EXIT: "Exited", RISK: "Risk", INFO: "Info",
@@ -980,8 +990,157 @@ function updateSetupLot() {
 }
 ["exchange", "tradingsymbol"].forEach((n) => $("#setupForm")[n].addEventListener("input", updateSetupLot));
 
+// ============================== WATCHLIST ============================== //
+let watchRows = [];
+async function loadWatchlist() {
+  const { ok, body } = await api("/api/watchlist");
+  if (!ok) return;
+  watchRows = body.items || [];
+  const count = $("#navWatchCount");
+  count.textContent = watchRows.length || "";
+  count.className = "count" + (watchRows.some((r) => r.open) ? " live" : "");
+  if (currentView() !== "watchlist") return;
+  const px = (v) => v == null ? "—" : Number(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  $("#watchBody").innerHTML = watchRows.length ? watchRows.map((r) => {
+    const chg = r.change == null ? `<span class="muted">—</span>`
+      : `<span class="${pnlClass(r.change)}">${r.change >= 0 ? "+" : "−"}${px(Math.abs(r.change))} (${r.change_pct >= 0 ? "+" : "−"}${Math.abs(r.change_pct).toFixed(2)}%)</span>`;
+    const trades = [];
+    if (r.open) trades.push(`<span class="badge ENTERED">${r.open} open</span> <span class="${pnlClass(r.open_pnl)}">${rupees(r.open_pnl)}</span>`);
+    if (r.waiting) trades.push(`<span class="badge PENDING">${r.waiting} waiting</span>`);
+    return `<tr>
+      <td><b class="w-sym">${esc(r.symbol)}</b> <span class="muted">${esc(r.exchange)}</span><div class="muted w-name">${esc(r.name || "")}</div></td>
+      <td class="num w-px">${px(r.ltp)}</td>
+      <td class="num">${chg}</td>
+      <td>${trades.join(" ") || `<span class="muted">None</span>`}</td>
+      <td class="w-actions">
+        <button class="btn small amber" data-watch="trade" data-ex="${esc(r.exchange)}" data-sym="${esc(r.symbol)}">Trade</button>
+        <button class="btn small grey" data-watch="remove" data-ex="${esc(r.exchange)}" data-sym="${esc(r.symbol)}" aria-label="Remove ${esc(r.symbol)}">Remove</button>
+      </td></tr>`;
+  }).join("") : `<tr><td colspan="5" class="empty">Your watchlist is empty. Search for a stock above to add it.</td></tr>`;
+  // keep the open trade form's "now" price fresh
+  const f = $("#watchTradeForm"), cur = watchRows.find((r) => r.symbol === f.tradingsymbol.value && r.exchange === f.exchange.value);
+  if (cur && $("#watchTrade").open) $("#watchTradePrice").textContent = cur.ltp ? `Now ₹${px(cur.ltp)}` : "";
+}
+setInterval(() => { if (currentView() === "watchlist") loadWatchlist(); }, 2000);
+
+// search Zerodha's list of listed shares and add one
+let searchTimer = null, searchItems = [], searchIdx = -1;
+function closeResults() {
+  $("#watchResults").hidden = true; $("#watchSearch").setAttribute("aria-expanded", "false"); searchIdx = -1;
+}
+function paintResults() {
+  const ul = $("#watchResults");
+  ul.innerHTML = searchItems.map((r, i) => `<li role="option" data-i="${i}" class="${i === searchIdx ? "on" : ""}"
+      aria-selected="${i === searchIdx}"><b>${esc(r.symbol)}</b> <span class="muted">${esc(r.name)}</span></li>`).join("");
+  ul.hidden = !searchItems.length;
+  $("#watchSearch").setAttribute("aria-expanded", String(!ul.hidden));
+}
+$("#watchSearch").addEventListener("input", (e) => {
+  clearTimeout(searchTimer);
+  const q = e.target.value.trim();
+  if (!q) { searchItems = []; closeResults(); return; }
+  searchTimer = setTimeout(async () => {
+    const { body } = await api(`/api/stocks/search?exchange=${$("#watchExch").value}&q=${encodeURIComponent(q)}`);
+    searchItems = body.results || []; searchIdx = searchItems.length ? 0 : -1;
+    if (!searchItems.length && body.message) { $("#watchMsg").textContent = body.message; $("#watchMsg").className = "form-msg err"; }
+    paintResults();
+  }, 250);
+});
+$("#watchSearch").addEventListener("keydown", (e) => {
+  if ($("#watchResults").hidden) return;
+  if (e.key === "ArrowDown") { searchIdx = Math.min(searchItems.length - 1, searchIdx + 1); paintResults(); e.preventDefault(); }
+  else if (e.key === "ArrowUp") { searchIdx = Math.max(0, searchIdx - 1); paintResults(); e.preventDefault(); }
+  else if (e.key === "Enter" && searchIdx >= 0) { addWatch(searchItems[searchIdx]); e.preventDefault(); }
+  else if (e.key === "Escape") closeResults();
+});
+$("#watchResults").addEventListener("mousedown", (e) => {
+  const li = e.target.closest("li[data-i]");
+  if (li) { e.preventDefault(); addWatch(searchItems[Number(li.dataset.i)]); }
+});
+$("#watchSearch").addEventListener("blur", () => setTimeout(closeResults, 150));
+async function addWatch(item) {
+  const msg = $("#watchMsg");
+  const { ok, body } = await api("/api/watchlist", { method: "POST", body: JSON.stringify({ exchange: item.exchange, symbol: item.symbol }) });
+  msg.textContent = body.message || (ok ? "Added." : "Couldn't add that stock.");
+  msg.className = "form-msg " + (ok ? "ok" : "err");
+  $("#watchSearch").value = ""; searchItems = []; closeResults();
+  loadWatchlist();
+}
+
+// row buttons: Trade / Remove
+$("#watchBody").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-watch]");
+  if (!btn) return;
+  const ex = btn.dataset.ex, sym = btn.dataset.sym;
+  if (btn.dataset.watch === "remove") {
+    if (!confirm(`Remove ${sym} from your watchlist? Its trades are not affected.`)) return;
+    await api(`/api/watchlist/${encodeURIComponent(ex)}/${encodeURIComponent(sym)}`, { method: "DELETE" });
+    loadWatchlist();
+    return;
+  }
+  openWatchTrade(ex, sym);
+});
+
+function openWatchTrade(ex, sym) {
+  const f = $("#watchTradeForm"), row = watchRows.find((r) => r.symbol === sym && r.exchange === ex) || {};
+  f.exchange.value = ex; f.tradingsymbol.value = sym;
+  $("#watchTradeTitle").textContent = `Trade ${sym}`;
+  $("#watchTradePrice").textContent = row.ltp ? `Now ₹${Number(row.ltp).toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : "";
+  if (row.ltp) f.entry_price.value = Number(row.ltp).toFixed(2);
+  $("#watchTradeMsg").textContent = "";
+  $("#watchTrade").open = true;
+  syncWatchTrade();
+  $("#watchTrade").scrollIntoView({ behavior: "smooth", block: "start" });
+  f.quantity.focus({ preventScroll: true });
+}
+$("#watchTradeCancel").addEventListener("click", () => { $("#watchTrade").open = false; });
+
+// plain-language summary of what the agent will do, plus the capital check
+function syncWatchTrade() {
+  const f = $("#watchTradeForm");
+  const cond = f.entry_condition.value;
+  $("#watchTriggerWrap").hidden = cond === "ANY";
+  const sym = f.tradingsymbol.value, qty = parseInt(f.quantity.value, 10) || 0;
+  const buy = f.direction.value === "LONG";
+  const when = [];
+  if (f.entry_time.value) when.push(`at ${f.entry_time.value}`);
+  if (cond === "ABOVE") when.push(`once the price rises to ₹${f.entry_price.value || "?"}`);
+  if (cond === "BELOW") when.push(`once the price falls to ₹${f.entry_price.value || "?"}`);
+  const exits = [];
+  if (Number(f.target_profit.value) > 0) exits.push(`profit reaches ₹${Number(f.target_profit.value).toLocaleString("en-IN")}`);
+  if (Number(f.max_loss.value) > 0) exits.push(`loss reaches ₹${Number(f.max_loss.value).toLocaleString("en-IN")}`);
+  if (Number(f.target.value) > 0) exits.push(`the price reaches ₹${f.target.value}`);
+  if (Number(f.stoploss.value) > 0) exits.push(`the price ${buy ? "falls" : "rises"} to ₹${f.stoploss.value}`);
+  if (f.square_off_time.value) exits.push(`it's ${f.square_off_time.value}`);
+  const product = f.product.value === "MIS" ? "intraday" : "for delivery";
+  $("#watchTradeSummary").innerHTML = sym && qty
+    ? `The agent will <b>${buy ? "buy" : "sell"} ${qty} ${esc(sym)}</b> ${product} ${when.length ? when.join(" and ") : "as soon as it is running"}, `
+      + (exits.length ? `and close it when ${exits.join(", or when ")}, whichever comes first.` : `<span class="neg">but no exit is set yet. Add a take profit, a stop loss or a square-off time.</span>`)
+    : "";
+  requestMargin("watchCapital", { exchange: f.exchange.value, product: f.product.value,
+    legs: [{ symbol: sym, action: buy ? "BUY" : "SELL", qty }] });
+}
+$("#watchTradeForm").addEventListener("input", syncWatchTrade);
+
+$("#watchTradeForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target, msg = $("#watchTradeMsg");
+  const fd = new FormData(f), p = {};
+  for (const [k, v] of fd.entries()) p[k] = v;
+  if (p.entry_condition === "ANY") p.entry_price = 0;
+  p.name = `${p.tradingsymbol} ${p.product === "MIS" ? "intraday" : "delivery"}`;
+  p.order_type = "MARKET";
+  p.source = "watchlist";
+  const { ok, body } = await api("/api/setups", { method: "POST", body: JSON.stringify(p) });
+  if (!ok) { msg.textContent = body.message || "The trade wasn't added."; msg.className = "form-msg err"; return; }
+  msg.textContent = "Trade added. It runs when you press Start, and shows under Single trades.";
+  msg.className = "form-msg ok";
+  refresh(); loadWatchlist();
+  setTimeout(() => { $("#watchTrade").open = false; }, 2500);
+});
+
 // ============================ NAVIGATION ============================== //
-const VIEWS = ["overview", "strategies", "trades", "history", "activity", "account"];
+const VIEWS = ["overview", "watchlist", "strategies", "trades", "history", "activity", "account"];
 function currentView() {
   const v = location.hash.slice(1).split("/")[0];
   return VIEWS.includes(v) ? v : "overview";
@@ -999,6 +1158,11 @@ function showView() {
   });
   document.title = `${$("#view-" + v).dataset.title} | Trading Agent`;
   if (v === "account") loadAccount();
+  if (v === "watchlist") {
+    // "#watchlist/trade/NSE/INFY" opens the trade form for that stock
+    const m = location.hash.match(/^#watchlist\/trade\/([A-Z]+)\/([A-Z0-9&\-]+)$/i);
+    loadWatchlist().then(() => { if (m) openWatchTrade(m[1].toUpperCase(), m[2].toUpperCase()); });
+  }
   window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", showView);
@@ -1230,6 +1394,7 @@ function renderAccount(b) {
 
 initCharts();
 showView();
+loadWatchlist();
 tickClock();
 setInterval(tickClock, 15000);
 loadMeta();

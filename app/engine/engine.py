@@ -113,6 +113,17 @@ class TradingEngine:
         self._sampler_stop = threading.Event()
         threading.Thread(target=self._equity_loop, daemon=True).start()
 
+        # Watchlist: stocks whose live price is tracked even without a trade.
+        self._watch: Dict[tuple, int] = {}          # (exchange, symbol) -> instrument token
+        self._watch_tokens: set = set()
+        for w in storage.load_watchlist():
+            tok = self.resolver.resolve(w["exchange"], w["symbol"])
+            if tok is not None:
+                self._watch[(w["exchange"].upper(), w["symbol"].upper())] = tok
+                self._watch_tokens.add(tok)
+        if self._watch_tokens:
+            self.ticker.subscribe(list(self._watch_tokens))
+
         # Order worker: every entry/exit runs here, one job at a time, so the
         # engine never blocks while waiting for the exchange to confirm a fill,
         # and two jobs can never trade the same instrument at once.
@@ -356,6 +367,51 @@ class TradingEngine:
             # make sure the feed watches this token
             self.ticker.seed_price(setup.instrument_token, setup.entry_price)
             self.ticker.subscribe([setup.instrument_token])
+
+    # ------------------------------------------------------------------ #
+    #  watchlist
+    # ------------------------------------------------------------------ #
+    def watch_add(self, exchange: str, symbol: str) -> tuple:
+        key = ((exchange or "NSE").upper(), (symbol or "").upper().strip())
+        if not key[1]:
+            return False, "Pick a stock to add."
+        if key in self._watch:
+            return False, f"{key[1]} is already in your watchlist."
+        tok = self.resolver.resolve(*key)
+        if tok is None:
+            return False, f"Couldn't find {key[1]} on {key[0]}."
+        with self._lock:
+            self._watch[key] = tok
+            self._watch_tokens.add(tok)
+            storage.save_watchlist([{"exchange": e, "symbol": s} for e, s in self._watch])
+        self.ticker.subscribe([tok])
+        return True, f"Added {key[1]}."
+
+    def watch_remove(self, exchange: str, symbol: str) -> tuple:
+        key = ((exchange or "NSE").upper(), (symbol or "").upper().strip())
+        with self._lock:
+            tok = self._watch.pop(key, None)
+            if tok is None:
+                return False, "Not in your watchlist."
+            self._watch_tokens.discard(tok)
+            storage.save_watchlist([{"exchange": e, "symbol": s} for e, s in self._watch])
+        return True, f"Removed {key[1]}."
+
+    def watch_items(self) -> list:
+        """Watchlist rows with the latest price and this stock's trades."""
+        with self._lock:
+            rows = []
+            for (exch, sym), tok in self._watch.items():
+                trades = [s for s in self._setups.values()
+                          if s.exchange == exch and s.tradingsymbol == sym]
+                rows.append({
+                    "exchange": exch, "symbol": sym, "token": tok,
+                    "ltp": self._prices.get(tok),
+                    "waiting": sum(1 for t in trades if t.status == Status.PENDING.value),
+                    "open": sum(1 for t in trades if t.status == Status.ENTERED.value),
+                    "open_pnl": round(sum(t.pnl for t in trades if t.status == Status.ENTERED.value), 2),
+                })
+            return rows
 
     def _unknown_contract_msg(self, exchange: str, tradingsymbol: str) -> str:
         name = self.resolver.underlying_name(exchange, tradingsymbol)
@@ -757,6 +813,8 @@ class TradingEngine:
         return "NSE"
 
     def on_tick(self, token: int, ltp: float) -> None:
+        if token in self._watch_tokens:
+            self._prices[token] = ltp                # watchlist: always show the latest price
         ids = self._by_token.get(token)
         strat_pairs = self._strat_by_token.get(token)
         if not ids and not strat_pairs:
@@ -782,6 +840,14 @@ class TradingEngine:
                 if not self.running or self.killed or not s.enabled or s.id in self._busy:
                     continue
                 if s.status == Status.PENDING.value:
+                    if s.square_off_time and self._ist_hhmm_ge(s.square_off_time):
+                        s.status = Status.CANCELLED.value
+                        s.exit_reason = "EXPIRED"
+                        s.message = f"Didn't enter before the {s.square_off_time} square-off time."
+                        s.touch()
+                        self._log_event("INFO", f"'{s.name}' expired: no entry before {s.square_off_time}.", s)
+                        self._persist()
+                        continue
                     self._maybe_enter(s, ltp)
                 elif s.status == Status.ENTERED.value:
                     self._manage_open(s, ltp)
@@ -818,9 +884,12 @@ class TradingEngine:
                 s.pnl = round((s.avg_entry_price - ltp) * s.units, 2)
 
     def _maybe_enter(self, s: Setup, ltp: float) -> None:
+        if s.entry_time and not self._ist_hhmm_ge(s.entry_time):
+            return                                   # not time yet
         cond = s.entry_condition
         triggered = (
-            (cond == EntryCondition.ABOVE.value and ltp >= s.entry_price)
+            cond == EntryCondition.ANY.value
+            or (cond == EntryCondition.ABOVE.value and ltp >= s.entry_price)
             or (cond == EntryCondition.BELOW.value and ltp <= s.entry_price)
         )
         if not triggered:
@@ -872,7 +941,7 @@ class TradingEngine:
                                      f"(SL {s.stoploss} / TGT {s.target})", s)
             # Live: rest the stop-loss and target on the exchange so they survive
             # even if this app stops. If placement fails, we fall back to software.
-            if self.native_exits:
+            if self.native_exits and s.stoploss > 0 and s.target > 0:
                 self._place_native_exits(s)
             self._persist()
 
@@ -905,13 +974,25 @@ class TradingEngine:
                                     f"software SL/target active instead.", s)
 
     def _manage_open(self, s: Setup, ltp: float) -> None:
+        # Time and rupee rules apply in every mode (the exit cancels any resting
+        # exchange orders first, so nothing double-fires).
+        if s.square_off_time and self._ist_hhmm_ge(s.square_off_time):
+            self._exit_position(s, ltp, "SQUAREOFF")
+            return
+        if s.target_profit > 0 and s.pnl >= s.target_profit:
+            self._exit_position(s, ltp, "TARGET")
+            return
+        if s.max_loss > 0 and s.pnl <= -abs(s.max_loss):
+            self._exit_position(s, ltp, "MAXLOSS")
+            return
+
         # When SL/target rest on the exchange, the exchange + reconciler own the
-        # exit. Don't also exit in software (that would double-fire).
+        # price-level exits. Don't also exit in software (that would double-fire).
         if s.native_exits:
             return
 
         # Trailing stop-loss (optional)
-        if s.trailing_sl_points > 0:
+        if s.trailing_sl_points > 0 and s.stoploss > 0:
             if s.direction == Direction.LONG.value:
                 new_sl = round(ltp - s.trailing_sl_points, 2)
                 if new_sl > s.stoploss:
@@ -921,15 +1002,16 @@ class TradingEngine:
                 if new_sl < s.stoploss:
                     s.stoploss = new_sl
 
+        # price levels are optional: 0 means not set
         if s.direction == Direction.LONG.value:
-            if ltp <= s.stoploss:
+            if s.stoploss > 0 and ltp <= s.stoploss:
                 self._exit_position(s, ltp, "STOPLOSS")
-            elif ltp >= s.target:
+            elif s.target > 0 and ltp >= s.target:
                 self._exit_position(s, ltp, "TARGET")
         else:  # SHORT
-            if ltp >= s.stoploss:
+            if s.stoploss > 0 and ltp >= s.stoploss:
                 self._exit_position(s, ltp, "STOPLOSS")
-            elif ltp <= s.target:
+            elif s.target > 0 and ltp <= s.target:
                 self._exit_position(s, ltp, "TARGET")
 
     def _cancel_native(self, s: Setup) -> None:

@@ -413,6 +413,68 @@ def api_account(request: Request) -> JSONResponse:
     return JSONResponse(data)
 
 
+# --------------------------------------------------------------------------- #
+#  Watchlist
+# --------------------------------------------------------------------------- #
+_OHLC_CACHE: dict = {"ts": 0.0, "keys": (), "data": {}}
+
+
+def _watch_quotes(keys: list) -> dict:
+    """Previous close (and last price) for watchlist stocks, cached 2 minutes.
+    Needs live market data; returns {} without it."""
+    import time as _time
+    if KITE_DATA is None or not keys:
+        return {}
+    now = _time.time()
+    if _OHLC_CACHE["keys"] == tuple(keys) and now - _OHLC_CACHE["ts"] < 120:
+        return _OHLC_CACHE["data"]
+    try:
+        data = KITE_DATA.ohlc(keys)
+    except Exception:  # noqa: BLE001
+        return _OHLC_CACHE["data"]
+    _OHLC_CACHE.update(ts=now, keys=tuple(keys), data=data)
+    return data
+
+
+@app.get("/api/stocks/search")
+def api_stock_search(request: Request) -> JSONResponse:
+    q = request.query_params.get("q", "")
+    exch = request.query_params.get("exchange", "NSE")
+    if ENGINE.resolver.kite is None:
+        return JSONResponse({"results": [], "message": "Log in to Kite to search Zerodha's stock list."})
+    return JSONResponse({"results": ENGINE.resolver.search_stocks(q, exch)})
+
+
+@app.get("/api/watchlist")
+def api_watchlist() -> JSONResponse:
+    rows = ENGINE.watch_items()
+    quotes = _watch_quotes([f"{r['exchange']}:{r['symbol']}" for r in rows])
+    for r in rows:
+        q = quotes.get(f"{r['exchange']}:{r['symbol']}") or {}
+        close = float((q.get("ohlc") or {}).get("close") or 0) or None
+        if r["ltp"] is None and q.get("last_price"):
+            r["ltp"] = float(q["last_price"])
+        r["prev_close"] = close
+        r["change"] = round(r["ltp"] - close, 2) if (close and r["ltp"]) else None
+        r["change_pct"] = round((r["ltp"] - close) / close * 100, 2) if (close and r["ltp"]) else None
+        r["name"] = ENGINE.resolver.company_name(r["exchange"], r["symbol"])
+    return JSONResponse({"items": rows, "live": ENGINE.live_prices})
+
+
+@app.post("/api/watchlist")
+async def api_watch_add(request: Request) -> JSONResponse:
+    body = await request.json()
+    ok, msg = ENGINE.watch_add(body.get("exchange", "NSE"), body.get("symbol", ""))
+    _OHLC_CACHE["ts"] = 0
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+@app.delete("/api/watchlist/{exchange}/{symbol}")
+def api_watch_remove(exchange: str, symbol: str) -> JSONResponse:
+    ok, msg = ENGINE.watch_remove(exchange, symbol)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
 @app.get("/api/instrument")
 def api_instrument(request: Request) -> JSONResponse:
     """Lot size and tick size of one contract, for the New trade form."""
@@ -504,6 +566,18 @@ def api_spot(request: Request) -> JSONResponse:
 @app.post("/api/setups")
 async def api_add_setup(request: Request) -> JSONResponse:
     body = await request.json()
+    # forms may send numbers as text; empty means "off"
+    for k in ("entry_price", "stoploss", "target", "trailing_sl_points", "target_profit", "max_loss"):
+        try:
+            body[k] = float(body.get(k) or 0)
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "message": f"{k.replace('_', ' ')} must be a number."}, status_code=400)
+    try:
+        body["quantity"] = int(float(body.get("quantity") or 0))
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "message": "Quantity must be a whole number."}, status_code=400)
+    for k in ("entry_time", "square_off_time"):
+        body[k] = (body.get(k) or "").strip()
     setup = Setup.from_dict(body)
     ok, msg = ENGINE.add_setup(setup)
     return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)

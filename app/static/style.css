@@ -279,6 +279,29 @@ select:hover, input:hover { border-color: #46505f; }
 .spot-hint { font-size: 11px; font-weight: 600; margin-left: 4px; }
 .spot-hint.live { color: var(--gain); } .spot-hint.manual { color: var(--brass); }
 
+/* watchlist */
+.watch-add { display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
+.watch-add .form-msg { flex-basis: 100%; }
+.search-wrap { position: relative; flex: 1; min-width: 260px; max-width: 560px; }
+.search-wrap input { width: 100%; padding: 10px 12px; }
+.search-results {
+  position: absolute; z-index: 8; left: 0; right: 0; top: calc(100% + 4px); margin: 0; padding: 4px;
+  list-style: none; background: #161a22; border: 1px solid var(--rule); border-radius: 10px;
+  max-height: 320px; overflow-y: auto; box-shadow: 0 10px 30px rgba(0, 0, 0, .35);
+}
+.search-results li { padding: 8px 10px; border-radius: 7px; cursor: pointer; display: flex; gap: 10px; align-items: baseline; }
+.search-results li b { min-width: 96px; font-weight: 600; }
+.search-results li.on, .search-results li:hover { background: var(--raise); }
+.w-sym { font: 600 14.5px var(--display); }
+.w-name { font-size: 12px; max-width: 320px; white-space: normal; }
+.w-px { font: 600 15px var(--display); }
+.w-actions { width: 1%; white-space: nowrap; }
+.trade-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 14px; }
+.trade-head h2 { font-size: 18px; font-weight: 700; }
+.trade-summary { margin: 0; font-size: 14px; line-height: 1.6; max-width: 80ch; }
+.trade-summary:empty { display: none; }
+.trade-summary b { color: var(--brass); font-weight: 600; }
+
 /* capital (margin) needed box in the forms */
 .capital:empty { display: none; }
 .capital { border-left: 3px solid var(--brass); padding: 10px 14px; background: var(--raise); border-radius: 0 10px 10px 0; }

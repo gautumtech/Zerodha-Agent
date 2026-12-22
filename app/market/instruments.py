@@ -66,6 +66,24 @@ _INDEX_ORDER = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50",
 _INDEX_NAMES = set(_INDEX_ORDER) | {"NIFTYNEXT50", "BSE500", "INDIAVIX"}
 
 
+_JOIN_WORDS = {"OF", "AND", "THE", "&"}
+
+
+def _pretty_company(name: str) -> str:
+    """'HDFC BANK' -> 'HDFC Bank', 'STATE BANK OF INDIA' -> 'State Bank of India'.
+    Words with no vowels (HDFC, TCS, NTPC) are abbreviations and stay in capitals."""
+    words = []
+    for i, w in enumerate((name or "").split()):
+        up = w.upper()
+        if i and up in _JOIN_WORDS:
+            words.append(w.lower())
+        elif w.isalpha() and len(w) <= 5 and not any(c in "AEIOU" for c in up):
+            words.append(up)
+        else:
+            words.append(w.capitalize())
+    return " ".join(words)
+
+
 class InstrumentResolver:
     def __init__(self, kite=None):
         self.kite = kite
@@ -73,6 +91,7 @@ class InstrumentResolver:
         self._ticks: Dict[Tuple[str, str], float] = {}   # (exch, symbol) -> tick size
         self._lots: Dict[Tuple[str, str], int] = {}      # (exch, symbol) -> lot size
         self._names: Dict[Tuple[str, str], str] = {}     # (exch, symbol) -> underlying name
+        self._equities: List[Tuple[str, str, str]] = []  # (exch, symbol, company) for stock search
         # option records for building a chain: exch -> list of dicts
         self._options: Dict[str, List[dict]] = {}
         # futures for "spot" lookup on currency/commodity: exch -> name -> [(expiry, symbol)]
@@ -90,6 +109,9 @@ class InstrumentResolver:
                         self._cache[key] = int(inst["instrument_token"])
                         if inst.get("name"):
                             self._names[key] = str(inst["name"]).upper()
+                        if (exch in ("NSE", "BSE") and (inst.get("instrument_type") or "").upper() == "EQ"
+                                and inst.get("segment") in ("NSE", "BSE")):
+                            self._equities.append((exch, key[1], str(inst.get("name") or "")))
                         try:
                             lot = int(inst.get("lot_size") or 0)
                             if lot > 0:
@@ -132,6 +154,26 @@ class InstrumentResolver:
         # across restarts. Kept well above real token ranges to avoid clashes.
         raw = f"{exchange}:{tradingsymbol}".upper().encode()
         return 900_000_000 + (zlib.crc32(raw) % 90_000_000)
+
+    def search_stocks(self, query: str, exchange: str = "NSE", limit: int = 12) -> List[dict]:
+        """Listed shares matching a query: symbol prefix first, then company name."""
+        q = (query or "").strip().upper()
+        if not q or self.kite is None:
+            return []
+        self._load_live()
+        exch = (exchange or "NSE").upper()
+        pool = [e for e in self._equities if e[0] == exch]
+        starts = [e for e in pool if e[1].startswith(q)]
+        named = [e for e in pool if not e[1].startswith(q) and q in e[2].upper()]
+        starts.sort(key=lambda e: (len(e[1]), e[1]))
+        out = (starts + sorted(named, key=lambda e: e[1]))[:limit]
+        return [{"exchange": e[0], "symbol": e[1], "name": _pretty_company(e[2])} for e in out]
+
+    def company_name(self, exchange: str, tradingsymbol: str) -> str:
+        if self.kite is None:
+            return ""
+        self._load_live()
+        return _pretty_company(self._names.get((exchange.upper(), tradingsymbol.upper()), ""))
 
     def underlying_name(self, exchange: str, tradingsymbol: str) -> str:
         if self.kite is not None:

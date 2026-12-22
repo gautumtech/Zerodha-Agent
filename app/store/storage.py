@@ -78,6 +78,28 @@ def load_trades() -> List[dict]:
         return []
 
 
+_WATCH_FILE = os.path.abspath(os.path.join(_DATA_DIR, "watchlist.json"))
+
+
+def load_watchlist() -> List[dict]:
+    """Watchlist entries [{exchange, symbol}], in the order they were added."""
+    try:
+        with open(_WATCH_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return [d for d in data if isinstance(d, dict) and d.get("symbol")] if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def save_watchlist(items: List[dict]) -> None:
+    _ensure_dir()
+    with _lock:
+        tmp = _WATCH_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(items, fh, indent=2)
+        os.replace(tmp, _WATCH_FILE)
+
+
 _RISK_FILE = os.path.abspath(os.path.join(_DATA_DIR, "risk_state.json"))
 
 

@@ -25,6 +25,7 @@ class EntryCondition(str, Enum):
     # Trigger entry when last traded price crosses the entry level.
     ABOVE = "ABOVE"   # enter when LTP >= entry_price  (breakout buy / resistance)
     BELOW = "BELOW"   # enter when LTP <= entry_price  (dip buy / breakdown)
+    ANY = "ANY"       # enter as soon as allowed (at entry_time if set, else at once)
 
 
 class Status(str, Enum):
@@ -39,6 +40,14 @@ class Status(str, Enum):
 EXCHANGES = ["NSE", "BSE", "NFO", "MCX", "CDS", "BFO"]
 PRODUCTS = ["MIS", "CNC", "NRML"]          # MIS=intraday, CNC=delivery, NRML=carry-forward
 ORDER_TYPES = ["MARKET", "LIMIT"]
+
+
+def _valid_hhmm(t: str) -> bool:
+    try:
+        h, m = (int(x) for x in t.split(":")[:2])
+        return 0 <= h < 24 and 0 <= m < 60
+    except (ValueError, AttributeError):
+        return False
 
 
 @dataclass
@@ -57,6 +66,12 @@ class Setup:
     stoploss: float = 0.0                 # absolute price
     target: float = 0.0                   # absolute price
     trailing_sl_points: float = 0.0       # 0 = disabled; else trail SL by this many points
+    # time and rupee rules (all optional; "" / 0 = off)
+    entry_time: str = ""                  # HH:MM IST: don't enter before this
+    square_off_time: str = ""             # HH:MM IST: close the position at/after this
+    target_profit: float = 0.0            # Rs: close when P&L reaches +this
+    max_loss: float = 0.0                 # Rs: close when P&L reaches -this
+    source: str = ""                      # "watchlist" when created from the watchlist
     enabled: bool = True
 
     # ---- identity / runtime state ----
@@ -105,22 +120,35 @@ class Setup:
             return "Direction must be LONG or SHORT."
         if self.quantity <= 0:
             return "Quantity must be greater than 0."
-        if self.entry_price <= 0:
-            return "Entry price must be greater than 0."
-        if self.stoploss <= 0 or self.target <= 0:
-            return "Stop-loss and target prices are required."
+        if self.entry_condition not in [c.value for c in EntryCondition]:
+            return "Choose when to enter."
+        if self.entry_condition != EntryCondition.ANY.value and self.entry_price <= 0:
+            return "Enter the price that should trigger the entry."
+        for label, t in (("Entry time", self.entry_time), ("Square-off time", self.square_off_time)):
+            if t and not _valid_hhmm(t):
+                return f"{label} must be a time like 09:30."
+        if self.entry_time and self.square_off_time and self.square_off_time <= self.entry_time:
+            return "Square-off time must be after the entry time."
+        if self.target_profit < 0 or self.max_loss < 0:
+            return "Profit and loss limits are amounts in rupees, so they can't be negative."
+        if not (self.stoploss > 0 or self.target > 0 or self.target_profit > 0
+                or self.max_loss > 0 or self.square_off_time):
+            return ("Set at least one way to exit: a stop loss, a take profit, a target or "
+                    "stop-loss price, or a square-off time.")
 
-        # Sanity: SL and target must be on the correct sides for the direction.
-        if self.direction == Direction.LONG.value:
-            if self.stoploss >= self.entry_price:
-                return "For a LONG trade, stop-loss must be BELOW entry price."
-            if self.target <= self.entry_price:
-                return "For a LONG trade, target must be ABOVE entry price."
-        else:  # SHORT
-            if self.stoploss <= self.entry_price:
-                return "For a SHORT trade, stop-loss must be ABOVE entry price."
-            if self.target >= self.entry_price:
-                return "For a SHORT trade, target must be BELOW entry price."
+        # Sanity: price levels must be on the correct side of a known entry price.
+        ref = self.entry_price if self.entry_condition != EntryCondition.ANY.value else 0
+        if ref > 0:
+            if self.direction == Direction.LONG.value:
+                if self.stoploss and self.stoploss >= ref:
+                    return "For a buy, the stop-loss price must be below the entry price."
+                if self.target and self.target <= ref:
+                    return "For a buy, the target price must be above the entry price."
+            else:  # SHORT
+                if self.stoploss and self.stoploss <= ref:
+                    return "For a sell, the stop-loss price must be above the entry price."
+                if self.target and self.target >= ref:
+                    return "For a sell, the target price must be below the entry price."
         return None
 
     def touch(self) -> None:
