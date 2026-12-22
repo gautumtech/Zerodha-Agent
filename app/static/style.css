@@ -279,6 +279,18 @@ select:hover, input:hover { border-color: #46505f; }
 .spot-hint { font-size: 11px; font-weight: 600; margin-left: 4px; }
 .spot-hint.live { color: var(--gain); } .spot-hint.manual { color: var(--brass); }
 
+/* capital (margin) needed box in the forms */
+.capital:empty { display: none; }
+.capital { border-left: 3px solid var(--brass); padding: 10px 14px; background: var(--raise); border-radius: 0 10px 10px 0; }
+.capital p { margin: 0; font-size: 13px; }
+.cap-figures { display: flex; flex-wrap: wrap; gap: 10px 32px; margin: 0 0 8px; }
+.cap-figures dt { color: var(--dim); font-size: 12px; }
+.cap-figures dd { margin: 2px 0 0; font-size: 14px; }
+.cap-figures dd b { font: 700 18px var(--display); }
+.detail-cap { margin: 12px 0 4px; }
+.cap-bad { color: var(--loss); }
+.cap-ok { color: var(--gain); }
+
 /* leg preview inside the strategy form */
 .legs-preview { background: var(--raise); border-radius: 10px; padding: 10px 14px; }
 .legs-preview:empty { display: none; }

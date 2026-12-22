@@ -17,6 +17,43 @@ from .base import OrderResult, OrderStatus
 log = logging.getLogger("kite_broker")
 
 
+def segment_for(exchange: str) -> str:
+    """Kite funds segment that pays for orders on this exchange."""
+    return "commodity" if (exchange or "").upper() == "MCX" else "equity"
+
+
+def margin_for(kite, orders: list) -> dict:
+    """Ask Zerodha for the margin a basket needs (read-only, places nothing).
+
+    Returns {required, before_hedge, charges} in rupees. `required` is what
+    Zerodha actually blocks when the whole basket is in place (hedge benefit
+    applied); `before_hedge` is the sum of each order on its own."""
+    params = [dict(exchange=o["exchange"], tradingsymbol=o["tradingsymbol"],
+                   transaction_type=o["transaction_type"], variety="regular",
+                   product=o.get("product", "NRML"), order_type="MARKET",
+                   quantity=int(o["quantity"]), price=0, trigger_price=0) for o in orders]
+    if len(params) == 1:
+        m = kite.order_margins(params)
+        total = float((m[0] if m else {}).get("total", 0) or 0)
+        ch = float(((m[0] if m else {}).get("charges") or {}).get("total", 0) or 0)
+        return {"required": round(total, 2), "before_hedge": round(total, 2), "charges": round(ch, 2)}
+    m = kite.basket_order_margins(params, consider_positions=True, mode="compact")
+    charges = m.get("charges") or {}
+    if isinstance(charges, list):
+        ch = sum(float((c or {}).get("total", 0) or 0) for c in charges)
+    else:
+        ch = float(charges.get("total", 0) or 0)
+    return {"required": round(float((m.get("final") or {}).get("total", 0) or 0), 2),
+            "before_hedge": round(float((m.get("initial") or {}).get("total", 0) or 0), 2),
+            "charges": round(ch, 2)}
+
+
+def available_for(kite, exchange: str) -> float:
+    """Funds available to trade in the segment that covers this exchange."""
+    seg = kite.margins(segment_for(exchange))
+    return round(float(seg.get("net", 0) or 0), 2)
+
+
 class KiteBroker:
     name = "live"
     supports_native_exits = True
@@ -129,6 +166,18 @@ class KiteBroker:
         except Exception as exc:  # noqa: BLE001
             log.exception("target placement failed")
             return OrderResult(ok=False, message=str(exc))
+
+    # ------------------------------------------------------------------ #
+    #  margin (capital) checks
+    # ------------------------------------------------------------------ #
+    def basket_margin(self, orders: list) -> dict:
+        """Exact margin Zerodha will block for these orders together, with the
+        hedge benefit. orders: [{exchange, tradingsymbol, transaction_type,
+        quantity, product}]."""
+        return margin_for(self.kite, orders)
+
+    def available_margin(self, exchange: str) -> float:
+        return available_for(self.kite, exchange)
 
     def cancel_order(self, order_id: str) -> tuple[bool, str]:
         try:

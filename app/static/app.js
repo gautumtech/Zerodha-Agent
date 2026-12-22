@@ -212,6 +212,7 @@ function buildLegs() {
       ${rowFor("SELL", nc)}${rowFor("SELL", np)}${isShort ? "" : rowFor("BUY", fc) + rowFor("BUY", fp)}
     </tbody></table>`;
   $("#stratLegsPreview").innerHTML = warn + table + note;
+  updateStratMargin();
 }
 
 ["#stratStrike", "#stratNearExp", "#stratFarExp"].forEach((s) => $(s).addEventListener("change", buildLegs));
@@ -766,6 +767,7 @@ function renderStratLegs(body) {
   }
 }
 
+const detailCap = { id: null, ts: 0, html: "", loading: false };
 function renderStratDetail(el, b) {
   if (!el) return;
   const money = (v) => (v == null ? "—" : (v < 0 ? "-₹" : "₹") + Math.abs(v).toLocaleString("en-IN"));
@@ -814,7 +816,25 @@ function renderStratDetail(el, b) {
       <span class="muted">(${ch.orders} orders, an estimate)</span></div>
     <dl class="charges-list">${chItems.map(([k, v]) => `<div><dt>${k}</dt><dd>${amt(v)}</dd></div>`).join("")}</dl>
   </div>` : "";
+  // waiting to enter: show the capital it will need (cached 30 s per strategy)
+  let capBox = "";
+  if (b.status === "PENDING" && (b.legs || []).length) {
+    const sid = $("#chartStratSel").value;
+    const fresh = detailCap.id === sid && Date.now() - detailCap.ts < 30000;
+    capBox = `<div class="capital detail-cap" id="detailCapital">${fresh ? detailCap.html : `<p class="muted">Checking the margin needed…</p>`}</div>`;
+    if (!fresh && !detailCap.loading) {
+      detailCap.loading = true;
+      const legs = b.legs.map((l) => ({ symbol: String(l.symbol).split(":").pop(), action: l.action, qty: l.qty }));
+      const exchange = String(b.legs[0].symbol).split(":")[0] || "NFO";
+      api("/api/margin", { method: "POST", body: JSON.stringify({ exchange, product: b.legs[0].product || "NRML", legs }) })
+        .then(({ body }) => {
+          Object.assign(detailCap, { id: sid, ts: Date.now(), html: capitalHTML(body), loading: false });
+          const box = $("#detailCapital"); if (box) box.innerHTML = detailCap.html;
+        }).catch(() => { detailCap.loading = false; });
+    }
+  }
   el.innerHTML = `
+    ${capBox}
     <div class="detail-top">${figures}${facts}</div>
     ${legRows ? `<table class="leg-table"><thead><tr>
       <th>Leg</th><th>Side</th><th>Contract</th><th class="num">Qty</th><th class="num">Entry</th>
@@ -865,6 +885,55 @@ async function refreshCharts() {
   await updateLegCandles();
   await updateTrades();
 }
+
+// ======================== CAPITAL (MARGIN) NEEDED ===================== //
+// Asks Zerodha (read-only) how much margin a trade needs, with the hedge
+// benefit, and compares it with the funds available.
+function capitalHTML(m) {
+  if (!m || !m.ok) return `<p class="muted">${esc((m && m.message) || "Margin needed: not available.")}</p>`;
+  const hedge = m.before_hedge > m.required + 1
+    ? ` <span class="muted">(${inr(m.before_hedge)} without the hedge benefit)</span>` : "";
+  const avail = m.available == null ? "—" : inr(m.available);
+  let verdict = "";
+  if (m.shortfall > 0) verdict = `<p class="cap-bad">Short by <b>${inr(m.shortfall)}</b>. Add funds in Zerodha or trade fewer lots; otherwise the agent won't enter in live mode.</p>`;
+  else if (m.available != null) verdict = `<p class="cap-ok">You have enough funds for this trade.</p>`;
+  return `<dl class="cap-figures">
+      <div><dt>Capital needed</dt><dd><b>${inr(m.required)}</b>${hedge}</dd></div>
+      <div><dt>Available to trade</dt><dd>${avail}</dd></div>
+      ${m.charges ? `<div><dt>Zerodha charges to enter</dt><dd>${inr(m.charges)}</dd></div>` : ""}
+    </dl>${verdict}`;
+}
+const marginTimers = {};
+function requestMargin(targetId, payload) {   // debounced: one request after the user stops changing things
+  clearTimeout(marginTimers[targetId]);
+  const el = $("#" + targetId);
+  if (!payload.legs.length || payload.legs.some((l) => !l.symbol || !(l.qty > 0))) { el.innerHTML = ""; return; }
+  el.innerHTML = `<p class="muted">Checking the margin needed…</p>`;
+  marginTimers[targetId] = setTimeout(async () => {
+    const { body } = await api("/api/margin", { method: "POST", body: JSON.stringify(payload) });
+    el.innerHTML = capitalHTML(body);
+  }, 600);
+}
+function updateStratMargin() {
+  const f = $("#stratForm"), isShort = $("#stratKind").value === "short_straddle";
+  const qty = (parseInt(f.lots.value, 10) || 0) * (parseInt(f.lot_size.value, 10) || 0);
+  const legs = isShort
+    ? [{ symbol: f.near_call.value, action: "SELL", qty }, { symbol: f.near_put.value, action: "SELL", qty }]
+    : [{ symbol: f.far_call.value, action: "BUY", qty }, { symbol: f.far_put.value, action: "BUY", qty },
+       { symbol: f.near_call.value, action: "SELL", qty }, { symbol: f.near_put.value, action: "SELL", qty }];
+  requestMargin("stratCapital", { exchange: $("#stratExchange").value, product: f.product.value, legs });
+}
+function updateSetupMargin() {
+  const f = $("#setupForm");
+  requestMargin("setupCapital", {
+    exchange: f.exchange.value, product: f.product.value,
+    legs: [{ symbol: f.tradingsymbol.value.trim(), action: f.direction.value === "SHORT" ? "SELL" : "BUY",
+             qty: parseInt(f.quantity.value, 10) || 0 }],
+  });
+}
+["lots", "lot_size", "product"].forEach((n) => $("#stratForm")[n].addEventListener("input", updateStratMargin));
+["exchange", "tradingsymbol", "direction", "quantity", "product"].forEach((n) =>
+  $("#setupForm")[n].addEventListener("input", updateSetupMargin));
 
 // ============================ NAVIGATION ============================== //
 const VIEWS = ["overview", "strategies", "trades", "history", "activity", "account"];

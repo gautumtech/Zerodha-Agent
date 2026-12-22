@@ -235,6 +235,23 @@ class TradingEngine:
         return (status.filled_quantity, status.average_price,
                 f"not filled within {int(FILL_TIMEOUT)} s, cancelled", res.order_id)
 
+    def _margin_shortfall(self, orders: list) -> str:
+        """Live only: '' if the account can fund these orders, else a plain
+        reason. If Zerodha's margin service itself fails we don't block (the
+        exchange still checks margin on every order), but we log it."""
+        if not hasattr(self.broker, "basket_margin"):
+            return ""                                   # paper mode: no real funds involved
+        try:
+            need = self.broker.basket_margin(orders)["required"]
+            have = self.broker.available_margin(orders[0]["exchange"])
+        except Exception as exc:  # noqa: BLE001
+            self._log_event("WARN", f"Margin check unavailable ({exc}); sending orders anyway.")
+            return ""
+        if need > have:
+            return (f"not enough margin: needs Rs.{need:,.0f}, available Rs.{have:,.0f} "
+                    f"(short by Rs.{need - have:,.0f})")
+        return ""
+
     def _close_qty(self, *, exchange, tradingsymbol, txn, qty, product, ltp, tag, tries=2) -> tuple:
         """Fill `qty` in up to `tries` attempts (a partial fill is retried for
         the rest). Returns (filled_qty, avg_price, message, last_order_id)."""
@@ -464,6 +481,18 @@ class TradingEngine:
         """Fill every leg or none. BUY legs go first so the hedge exists before
         anything is sold: you are never short an unprotected option, and the
         exchange gives the hedged (lower) margin for the sells."""
+        short = self._margin_shortfall(
+            [dict(exchange=l.exchange, tradingsymbol=l.tradingsymbol, transaction_type=l.action,
+                  quantity=l.quantity, product=l.product) for l in st.legs])
+        if short:
+            with self._lock:
+                st.status = StrategyStatus.ERROR.value
+                st.enabled = False
+                st.message = f"Not entered: {short}. No orders were sent."
+                st.touch()
+                self._log_event("RISK", f"'{st.name}' not entered: {short}.")
+                self._persist_strategies()
+            return
         order = sorted(st.legs, key=lambda l: 0 if l.action == LegAction.BUY.value else 1)
         filled: list = []                                  # (leg, qty, avg, order_id)
         for leg in order:
@@ -780,6 +809,17 @@ class TradingEngine:
         self._submit(s.id, lambda: self._enter_setup_job(s, txn, ltp))
 
     def _enter_setup_job(self, s: Setup, txn: str, ltp: float) -> None:
+        short = self._margin_shortfall([dict(exchange=s.exchange, tradingsymbol=s.tradingsymbol,
+                                             transaction_type=txn, quantity=s.quantity,
+                                             product=s.product)])
+        if short:
+            with self._lock:
+                s.status = Status.ERROR.value
+                s.message = f"Entry not filled: {short}. No order was sent."
+                s.touch()
+                self._log_event("RISK", f"'{s.name}' not entered: {short}.", s)
+                self._persist()
+            return
         q, avg, msg, oid = self._fill_order(
             exchange=s.exchange, tradingsymbol=s.tradingsymbol, txn=txn, qty=s.quantity,
             product=s.product, ltp=ltp, tag=s.id)
@@ -1101,6 +1141,7 @@ class TradingEngine:
                 "entry_price": round(l.entry_price, 2),
                 "last_price": round(l.last_price, 2),
                 "exit_price": round(l.exit_price, 2),
+                "product": l.product,
                 "pnl": round(l.leg_pnl(), 2),
             } for l in st.legs]
             leg_hist = list(self._strat_leg_hist.get(strat_id, []))

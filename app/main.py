@@ -413,6 +413,39 @@ def api_account(request: Request) -> JSONResponse:
     return JSONResponse(data)
 
 
+@app.post("/api/margin")
+async def api_margin(request: Request) -> JSONResponse:
+    """Capital a trade needs vs. funds available (read-only; places nothing).
+
+    Body: {exchange, product, legs: [{symbol, action, qty}]}.
+    """
+    from .broker.kite_broker import available_for, margin_for
+    body = await request.json()
+    exch = (body.get("exchange") or "NFO").upper()
+    product = body.get("product") or "NRML"
+    legs = [l for l in (body.get("legs") or []) if l.get("symbol") and int(l.get("qty") or 0) > 0]
+    if not legs:
+        return JSONResponse({"ok": False, "message": "Pick the contracts first."})
+    if KITE_AUTH is None:
+        return JSONResponse({"ok": False, "message": "Log in to Kite to see the margin needed."})
+    orders = [dict(exchange=exch, tradingsymbol=str(l["symbol"]).upper(),
+                   transaction_type="BUY" if str(l.get("action")).upper() == "BUY" else "SELL",
+                   quantity=int(l["qty"]), product=product) for l in legs]
+    try:
+        m = margin_for(KITE_AUTH, orders)
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)
+        if "token" in msg.lower():
+            msg = "Your Kite session has expired. Log in to Kite again to see the margin."
+        return JSONResponse({"ok": False, "message": msg})
+    try:
+        avail = available_for(KITE_AUTH, exch)
+    except Exception:  # noqa: BLE001
+        avail = None
+    short = round(max(0.0, m["required"] - avail), 2) if avail is not None else None
+    return JSONResponse({"ok": True, **m, "available": avail, "shortfall": short})
+
+
 # Index option underlyings -> their cash-index quote symbol on Kite.
 _INDEX_SPOT = {
     "NIFTY": "NSE:NIFTY 50",

@@ -176,6 +176,7 @@
               <input type="hidden" name="near_call" /><input type="hidden" name="near_put" />
               <input type="hidden" name="far_call" /><input type="hidden" name="far_put" />
               <div id="stratLegsPreview" class="legs-preview"></div>
+              <div id="stratCapital" class="capital" aria-live="polite"></div>
               <div class="form-actions">
                 <button type="submit" class="btn primary">Add strategy</button>
                 <div id="stratMsg" class="form-msg" role="status"></div>
@@ -268,6 +269,7 @@
                 <label>Target price<input name="target" type="number" step="0.05" required /></label>
                 <label>Trailing stop (points, 0 = off)<input name="trailing_sl_points" type="number" step="0.05" value="0" /></label>
               </fieldset>
+              <div id="setupCapital" class="capital" aria-live="polite"></div>
               <div class="form-actions">
                 <button type="submit" class="btn primary">Add trade</button>
                 <div id="formMsg" class="form-msg" role="status"></div>
