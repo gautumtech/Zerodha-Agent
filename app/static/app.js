@@ -349,7 +349,7 @@ function render(state) {
       <td class="num">${s.stoploss}</td>
       <td class="num">${s.target}</td>
       <td class="num">${s.quantity}</td>
-      <td><span class="badge ${s.status}">${statusLabel(s.status)}</span>${s.exit_reason ? ` <small class="muted">${reasonLabel(s.exit_reason)}</small>` : ""}${s.native_exits ? ` <small class="muted" title="Stop-loss and target are resting on the exchange">on exchange</small>` : ""}</td>
+      <td>${s.busy ? `<span class="badge busy">Placing order…</span>` : `<span class="badge ${s.status}">${statusLabel(s.status)}</span>`}${!s.busy && s.message && /incomplete|not filled|failed/i.test(s.message) ? `<div class="notice bad">${esc(s.message)}</div>` : ""}${s.exit_reason ? ` <small class="muted">${reasonLabel(s.exit_reason)}</small>` : ""}${s.native_exits ? ` <small class="muted" title="Stop-loss and target are resting on the exchange">on exchange</small>` : ""}</td>
       <td class="num pnl ${pnlClass(s.pnl)}">${money(s.pnl)}</td>
       <td>${toggleBtn} ${closeBtn} ${delBtn}</td>
     </tr>`;
@@ -410,7 +410,10 @@ function render(state) {
       <td class="st-main">
         <b class="st-name">${esc(st.name)}</b>
         <div class="muted">${esc(kindLabel(st.kind))}</div>
-        <div class="st-status"><span class="badge ${st.status}">${statusLabel(st.status)}</span>${st.exit_reason ? ` <span class="muted">${reasonLabel(st.exit_reason)}</span>` : ""}</div>
+        <div class="st-status">${st.busy
+          ? `<span class="badge busy">Placing orders…</span>`
+          : `<span class="badge ${st.status}">${statusLabel(st.status)}</span>${st.exit_reason ? ` <span class="muted">${reasonLabel(st.exit_reason)}</span>` : ""}`}</div>
+        ${!st.busy && st.message ? `<div class="notice ${st.status === "ERROR" || /incomplete|NOT|restarted/.test(st.message) ? "bad" : ""}">${esc(st.message)}</div>` : ""}
         <ul class="st-rules">${exitCell}</ul>
       </td>
       <td class="legs-cell">${legs}</td>

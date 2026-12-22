@@ -16,6 +16,11 @@ class PaperBroker:
     # Paper mode uses the engine's software SL/target (works offline, fully testable).
     supports_native_exits = False
 
+    def __init__(self) -> None:
+        # order_id -> (quantity, fill price), so order_status can report the
+        # fill exactly like the exchange does in live mode.
+        self._fills: dict = {}
+
     def place_order(
         self,
         *,
@@ -38,12 +43,9 @@ class PaperBroker:
         if fill <= 0:
             return OrderResult(ok=False, message="No price available to simulate fill.")
 
-        return OrderResult(
-            ok=True,
-            order_id="PAPER-" + uuid.uuid4().hex[:10],
-            avg_price=fill,
-            message="simulated fill",
-        )
+        order_id = "PAPER-" + uuid.uuid4().hex[:10]
+        self._fills[order_id] = (int(quantity), fill)
+        return OrderResult(ok=True, order_id=order_id, avg_price=fill, message="simulated fill")
 
     # The methods below exist only to satisfy the Broker interface. In paper
     # mode the engine manages SL/target in software and never calls these.
@@ -57,4 +59,7 @@ class PaperBroker:
         return True, "paper cancel"
 
     def order_status(self, order_id: str) -> OrderStatus:
-        return OrderStatus(status="OPEN")
+        if order_id in self._fills:     # paper market/limit orders fill instantly
+            qty, px = self._fills[order_id]
+            return OrderStatus(status="COMPLETE", filled_quantity=qty, average_price=px)
+        return OrderStatus(status="OPEN")   # resting SL/target placeholders

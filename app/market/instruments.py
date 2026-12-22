@@ -64,6 +64,7 @@ class InstrumentResolver:
     def __init__(self, kite=None):
         self.kite = kite
         self._cache: Dict[Tuple[str, str], int] = {}
+        self._ticks: Dict[Tuple[str, str], float] = {}   # (exch, symbol) -> tick size
         # option records for building a chain: exch -> list of dicts
         self._options: Dict[str, List[dict]] = {}
         # futures for "spot" lookup on currency/commodity: exch -> name -> [(expiry, symbol)]
@@ -79,6 +80,12 @@ class InstrumentResolver:
                     for inst in self.kite.instruments(exch):
                         key = (exch, inst["tradingsymbol"].upper())
                         self._cache[key] = int(inst["instrument_token"])
+                        try:
+                            ts = float(inst.get("tick_size") or 0)
+                            if ts > 0:
+                                self._ticks[key] = ts
+                        except (TypeError, ValueError):
+                            pass
                         itype = (inst.get("instrument_type") or "").upper()
                         if itype == "FUT":
                             fexp = inst.get("expiry")
@@ -108,6 +115,16 @@ class InstrumentResolver:
         # across restarts. Kept well above real token ranges to avoid clashes.
         raw = f"{exchange}:{tradingsymbol}".upper().encode()
         return 900_000_000 + (zlib.crc32(raw) % 90_000_000)
+
+    def tick_size(self, exchange: str, tradingsymbol: str) -> float:
+        """Minimum price step for a contract (orders off the tick are rejected)."""
+        exchange, tradingsymbol = exchange.upper(), tradingsymbol.upper()
+        if self.kite is not None:
+            self._load_live()
+            ts = self._ticks.get((exchange, tradingsymbol))
+            if ts:
+                return ts
+        return 0.0025 if exchange in ("CDS", "BCD") else 0.05
 
     def resolve(self, exchange: str, tradingsymbol: str) -> Optional[int]:
         exchange = exchange.upper()

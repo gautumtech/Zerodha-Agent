@@ -57,6 +57,8 @@ class Leg:
     entry_price: float = 0.0
     last_price: float = 0.0
     exit_price: float = 0.0
+    exit_filled: int = 0          # quantity already closed (a partial square-off is resumed, never repeated)
+    exit_value: float = 0.0       # sum of qty x price of those closing fills
     entry_order_id: str = ""
     exit_order_id: str = ""
 

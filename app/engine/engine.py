@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import datetime as _dt
 import logging
+import queue
 import threading
 import time
 from collections import deque
 from typing import Deque, Dict, List, Optional
 
-from ..broker.base import Broker
+from ..broker.base import Broker, OrderResult
 from ..market import hours
 from ..market.instruments import InstrumentResolver
 from ..store import storage
@@ -30,6 +31,12 @@ from .models import Direction, EntryCondition, Setup, Status
 from .strategies import LegAction, Strategy, StrategyStatus
 
 log = logging.getLogger("engine")
+
+# Persisted on a strategy while its orders are in flight (see restart check).
+PLACING_ENTRY = "Placing entry orders"
+PLACING_EXIT = "Placing exit orders"
+FILL_TIMEOUT = 10.0          # seconds to wait for the exchange to fill an order
+LIVE_LIMIT_BUFFER = 0.03     # live: limit 3% through the LTP, fills like a market order
 
 
 class TradingEngine:
@@ -106,6 +113,26 @@ class TradingEngine:
         self._sampler_stop = threading.Event()
         threading.Thread(target=self._equity_loop, daemon=True).start()
 
+        # Order worker: every entry/exit runs here, one job at a time, so the
+        # engine never blocks while waiting for the exchange to confirm a fill,
+        # and two jobs can never trade the same instrument at once.
+        self._busy: set = set()                     # ids with an order job in flight
+        self._jobs: "queue.Queue" = queue.Queue()
+        threading.Thread(target=self._order_worker, daemon=True).start()
+
+        # A restart while orders were being placed leaves the outcome unknown:
+        # stop that basket and ask for a check in Kite instead of guessing.
+        for st in self._strategies.values():
+            if st.message.startswith(PLACING_ENTRY) and st.status == StrategyStatus.PENDING.value:
+                st.status = StrategyStatus.ERROR.value
+                st.message = ("The agent restarted while placing entry orders. Check your "
+                              "positions in Kite before deleting or re-adding this strategy.")
+                st.enabled = False
+            elif st.message.startswith(PLACING_EXIT):
+                st.message = ("The agent restarted during square-off. It will retry the legs "
+                              "not yet closed. Check your positions in Kite.")
+        self._persist_strategies()
+
     @staticmethod
     def _ist_date() -> str:
         return hours.now_ist().date().isoformat()
@@ -134,10 +161,102 @@ class TradingEngine:
                 self.running = True
                 self._log_event("START", "Engine kept running across Kite reconnect.")
 
+    # ------------------------------------------------------------------ #
+    #  order worker + fill confirmation
+    # ------------------------------------------------------------------ #
+    def _order_worker(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            try:
+                job()
+            except Exception:  # noqa: BLE001
+                log.exception("order job failed")
+
+    def _submit(self, owner_id: str, fn) -> None:
+        """Queue an order job; while it runs the owner is skipped by on_tick."""
+        self._busy.add(owner_id)
+
+        def run() -> None:
+            try:
+                fn()
+            finally:
+                with self._lock:
+                    self._busy.discard(owner_id)
+        self._jobs.put(run)
+
+    def wait_idle(self, timeout: float = 60.0) -> bool:
+        end = time.time() + timeout
+        while self._busy and time.time() < end:
+            time.sleep(0.2)
+        return not self._busy
+
+    def _fill_order(self, *, exchange: str, tradingsymbol: str, txn: str, qty: int,
+                    product: str, ltp: float, tag: str) -> tuple:
+        """Send an order and wait until the exchange says what happened.
+
+        Returns (filled_qty, avg_price, message, order_id). A submitted order is
+        NOT a filled order: the exchange can still reject it (margin, price
+        band...), so we poll its status. Live orders are marketable limits a
+        little through the LTP (rounded to the tick), so they fill at once but
+        never at a freak price. Unfilled orders are cancelled after a timeout.
+        """
+        live = bool(getattr(self.broker, "supports_native_exits", False))
+        if live and ltp > 0:
+            tick = self.resolver.tick_size(exchange, tradingsymbol)
+            raw = ltp * (1 + LIVE_LIMIT_BUFFER) if txn == "BUY" else ltp * (1 - LIVE_LIMIT_BUFFER)
+            steps = (raw / tick)
+            steps = int(steps) + (1 if txn == "BUY" and steps != int(steps) else 0)  # round away from fill
+            price = round(max(tick, steps * tick), 4)
+            res = self.broker.place_order(exchange=exchange, tradingsymbol=tradingsymbol,
+                                          transaction_type=txn, quantity=qty, product=product,
+                                          order_type="LIMIT", price=price, last_price=ltp, tag=tag)
+        else:
+            res = self.broker.place_order(exchange=exchange, tradingsymbol=tradingsymbol,
+                                          transaction_type=txn, quantity=qty, product=product,
+                                          order_type="MARKET", last_price=ltp, tag=tag)
+        if not res.ok:
+            return 0, 0.0, res.message or "order refused", ""
+        end = time.time() + FILL_TIMEOUT
+        status = None
+        while time.time() < end:
+            status = self.broker.order_status(res.order_id)
+            if status.is_complete:
+                return (status.filled_quantity or qty,
+                        status.average_price or res.avg_price or ltp, "filled", res.order_id)
+            if status.is_dead:
+                return (status.filled_quantity, status.average_price,
+                        status.message or status.status.lower(), res.order_id)
+            time.sleep(0.4)
+        self.broker.cancel_order(res.order_id)
+        time.sleep(0.6)
+        status = self.broker.order_status(res.order_id)
+        return (status.filled_quantity, status.average_price,
+                f"not filled within {int(FILL_TIMEOUT)} s, cancelled", res.order_id)
+
+    def _close_qty(self, *, exchange, tradingsymbol, txn, qty, product, ltp, tag, tries=2) -> tuple:
+        """Fill `qty` in up to `tries` attempts (a partial fill is retried for
+        the rest). Returns (filled_qty, avg_price, message, last_order_id)."""
+        done, cost, msg, oid = 0, 0.0, "", ""
+        for _ in range(tries):
+            q, px, msg, oid = self._fill_order(exchange=exchange, tradingsymbol=tradingsymbol,
+                                               txn=txn, qty=qty - done, product=product,
+                                               ltp=ltp, tag=tag)
+            if q > 0:
+                cost += q * (px or ltp)
+                done += q
+            if done >= qty:
+                break
+        return done, (cost / done if done else 0.0), msg, oid
+
     def shutdown(self) -> None:
         """Stop this engine's threads and price feed so a fresh engine can
         replace it in the same process (used after the daily Kite login).
         State is already persisted on every change, so nothing is lost."""
+        if not self.wait_idle(60):          # never abandon an order mid-flight
+            log.warning("shutdown: order jobs still running after 60 s")
+        self._jobs.put(None)
         with self._lock:
             self.running = False
             self._persist()
@@ -333,56 +452,129 @@ class TradingEngine:
         storage.save_strategies(list(self._strategies.values()))
 
     def _enter_strategy(self, st: Strategy) -> None:
-        """Place all legs of the basket. All-or-nothing on a best-effort basis."""
-        placed = []
-        for leg in st.legs:
-            res = self.broker.place_order(
-                exchange=leg.exchange, tradingsymbol=leg.tradingsymbol,
-                transaction_type=leg.action, quantity=leg.quantity,
-                product=leg.product, order_type=st.order_type,
-                price=leg.last_price or None, last_price=leg.last_price, tag=st.id,
-            )
-            if not res.ok:
-                # roll back whatever we already placed
-                self._log_event("ERROR", f"Leg entry failed for '{st.name}' "
-                                         f"({leg.tradingsymbol}): {res.message}")
-                for done_leg in placed:
-                    rev = "SELL" if done_leg.action == LegAction.BUY.value else "BUY"
-                    self.broker.place_order(
-                        exchange=done_leg.exchange, tradingsymbol=done_leg.tradingsymbol,
-                        transaction_type=rev, quantity=done_leg.quantity,
-                        product=done_leg.product, order_type="MARKET",
-                        last_price=done_leg.last_price, tag=st.id,
-                    )
-                st.status = StrategyStatus.ERROR.value
-                st.message = f"Entry failed on {leg.tradingsymbol}: {res.message}"
-                st.touch()
-                return
-            leg.entry_price = res.avg_price or leg.last_price
-            leg.entry_order_id = res.order_id
-            placed.append(leg)
-
-        st.status = StrategyStatus.ENTERED.value
-        st.compute_entry_cost()
-        st.recompute_pnl()
+        """Queue the basket entry (runs on the order worker)."""
+        if st.id in self._busy:
+            return
+        st.message = PLACING_ENTRY + "…"
         st.touch()
-        self._add_mark(st.id, "ENTRY", 0.0, "basket")
-        net = "debit" if st.entry_cost >= 0 else "credit"
-        self._log_event("STRAT_ENTRY", f"Entered '{st.name}' ({len(st.legs)} legs) | "
-                                       f"net {net} Rs.{abs(st.entry_cost):,.2f}")
+        self._persist_strategies()
+        self._submit(st.id, lambda: self._enter_strategy_job(st))
+
+    def _enter_strategy_job(self, st: Strategy) -> None:
+        """Fill every leg or none. BUY legs go first so the hedge exists before
+        anything is sold: you are never short an unprotected option, and the
+        exchange gives the hedged (lower) margin for the sells."""
+        order = sorted(st.legs, key=lambda l: 0 if l.action == LegAction.BUY.value else 1)
+        filled: list = []                                  # (leg, qty, avg, order_id)
+        for leg in order:
+            with self._lock:
+                ltp = leg.last_price
+            q, avg, msg, oid = self._fill_order(
+                exchange=leg.exchange, tradingsymbol=leg.tradingsymbol, txn=leg.action,
+                qty=leg.quantity, product=leg.product, ltp=ltp, tag=st.id)
+            if q >= leg.quantity:
+                filled.append((leg, q, avg, oid))
+                continue
+            if q > 0:
+                filled.append((leg, q, avg, oid))          # partial: undo it too
+            self._log_event("ERROR", f"'{st.name}': {leg.action} {leg.tradingsymbol} was not "
+                                     f"filled ({msg}). Closing the legs already filled.")
+            stuck = self._unwind_legs(st, filled)
+            with self._lock:
+                st.status = StrategyStatus.ERROR.value
+                st.enabled = False
+                if stuck:
+                    st.message = (f"Entry stopped at {leg.tradingsymbol} ({msg}). These legs could "
+                                  f"NOT be closed: {', '.join(stuck)}. Close them in Kite now.")
+                    self._log_event("RISK", f"'{st.name}': open legs left after a failed entry "
+                                            f"({', '.join(stuck)}). Kill switch on.")
+                    self.kill_switch()
+                else:
+                    st.message = (f"Entry stopped at {leg.tradingsymbol} ({msg}). Every leg that "
+                                  f"had filled was closed again, so nothing is open.")
+                st.touch()
+                self._persist_strategies()
+            return
+
+        with self._lock:
+            for leg, q, avg, oid in filled:
+                leg.entry_price = round(avg or leg.last_price, 4)
+                leg.entry_order_id = oid
+            st.status = StrategyStatus.ENTERED.value
+            st.message = ""
+            st.compute_entry_cost()
+            st.recompute_pnl()
+            st.touch()
+            self._add_mark(st.id, "ENTRY", 0.0, "basket")
+            net = "debit" if st.entry_cost >= 0 else "credit"
+            self._log_event("STRAT_ENTRY", f"Entered '{st.name}' ({len(st.legs)} legs, all filled) | "
+                                           f"net {net} Rs.{abs(st.entry_cost):,.2f}")
+            self._persist_strategies()
+
+    def _unwind_legs(self, st: Strategy, filled: list) -> list:
+        """Reverse filled legs (newest first). Returns legs that stay open."""
+        stuck = []
+        for leg, q, _avg, _oid in reversed(filled):
+            rev = "SELL" if leg.action == LegAction.BUY.value else "BUY"
+            with self._lock:
+                ltp = leg.last_price
+            done, _px, msg, _ = self._close_qty(
+                exchange=leg.exchange, tradingsymbol=leg.tradingsymbol, txn=rev, qty=q,
+                product=leg.product, ltp=ltp, tag=st.id)
+            if done < q:
+                stuck.append(f"{leg.action} {q - done} {leg.tradingsymbol} ({msg})")
+        return stuck
 
     def _exit_strategy(self, st: Strategy, reason: str) -> None:
-        realised = 0.0
-        for leg in st.legs:
+        """Queue the basket square-off (runs on the order worker)."""
+        if st.id in self._busy or st.status != StrategyStatus.ENTERED.value:
+            return
+        st.message = PLACING_EXIT + "…"
+        st.touch()
+        self._persist_strategies()
+        self._submit(st.id, lambda: self._exit_strategy_job(st, reason))
+
+    def _exit_strategy_job(self, st: Strategy, reason: str) -> None:
+        """Close every leg, confirming each fill. Sold legs are bought back
+        first: that removes the open-ended risk before the hedges are sold.
+        The basket only counts as closed when every leg is confirmed closed."""
+        order = sorted(st.legs, key=lambda l: 0 if l.action == LegAction.SELL.value else 1)
+        stuck = []
+        for leg in order:
+            if leg.exit_price > 0:          # fully closed by an earlier attempt
+                continue
+            remaining = leg.quantity - leg.exit_filled   # resume a partial close, never repeat it
             rev = "SELL" if leg.action == LegAction.BUY.value else "BUY"
-            res = self.broker.place_order(
-                exchange=leg.exchange, tradingsymbol=leg.tradingsymbol,
-                transaction_type=rev, quantity=leg.quantity, product=leg.product,
-                order_type="MARKET", last_price=leg.last_price, tag=st.id,
-            )
-            leg.exit_price = res.avg_price or leg.last_price
-            leg.exit_order_id = res.order_id
-            realised += leg.leg_pnl(leg.exit_price)
+            with self._lock:
+                ltp = leg.last_price
+            done, avg, msg, oid = self._close_qty(
+                exchange=leg.exchange, tradingsymbol=leg.tradingsymbol, txn=rev,
+                qty=remaining, product=leg.product, ltp=ltp, tag=st.id)
+            with self._lock:
+                if done > 0:
+                    leg.exit_filled += done
+                    leg.exit_value += done * (avg or ltp)
+                    leg.exit_order_id = oid
+                if leg.exit_filled >= leg.quantity:
+                    leg.exit_price = round(leg.exit_value / leg.exit_filled, 4)   # average of all closing fills
+                else:
+                    stuck.append(f"{rev} {leg.quantity - leg.exit_filled} {leg.tradingsymbol} ({msg})")
+                self._persist_strategies()
+
+        with self._lock:
+            if stuck:
+                st.message = (f"Square-off incomplete. Still open: {', '.join(stuck)}. Close these "
+                              f"in Kite, or press Square off now to retry.")
+                st.touch()
+                self._persist_strategies()
+                self._log_event("RISK", f"'{st.name}': square-off incomplete ({', '.join(stuck)}).")
+                return
+            st.message = ""
+            self._finish_strategy_close(st, reason)
+            self._persist_strategies()
+
+    def _finish_strategy_close(self, st: Strategy, reason: str) -> None:
+        realised = sum(leg.leg_pnl(leg.exit_price) for leg in st.legs)
         st.status = StrategyStatus.CLOSED.value
         st.exit_reason = reason
         st.pnl = round(realised, 2)
@@ -531,7 +723,7 @@ class TradingEngine:
                     continue
                 s.last_price = ltp
                 self._update_unrealised(s, ltp)
-                if not self.running or self.killed or not s.enabled:
+                if not self.running or self.killed or not s.enabled or s.id in self._busy:
                     continue
                 if s.status == Status.PENDING.value:
                     self._maybe_enter(s, ltp)
@@ -546,24 +738,21 @@ class TradingEngine:
                 st.legs[leg_idx].last_price = ltp
                 if st.status == StrategyStatus.ENTERED.value:
                     st.recompute_pnl()
-                if not self.running or self.killed or not st.enabled:
+                if not self.running or self.killed or not st.enabled or st.id in self._busy:
                     continue
                 if st.status == StrategyStatus.PENDING.value:
                     # scheduled entry: wait until entry_time (IST) if one is set
                     ready = (not st.entry_time) or self._ist_hhmm_ge(st.entry_time)
                     if ready and all(l.last_price > 0 for l in st.legs):
                         self._enter_strategy(st)
-                        self._persist_strategies()
                 elif st.status == StrategyStatus.ENTERED.value:
                     # time-based square-off (end of day) takes priority
                     if self._square_off_due(st):
                         self._exit_strategy(st, "SQUAREOFF")
-                        self._persist_strategies()
                     else:
                         reason = st.should_exit()
                         if reason:
                             self._exit_strategy(st, reason)
-                            self._persist_strategies()
 
     def _update_unrealised(self, s: Setup, ltp: float) -> None:
         if s.status == Status.ENTERED.value and s.avg_entry_price > 0:
@@ -587,30 +776,38 @@ class TradingEngine:
             return
 
         txn = "BUY" if s.direction == Direction.LONG.value else "SELL"
-        res = self.broker.place_order(
-            exchange=s.exchange, tradingsymbol=s.tradingsymbol,
-            transaction_type=txn, quantity=s.quantity, product=s.product,
-            order_type=s.order_type, price=s.entry_price, last_price=ltp,
-            tag=s.id,
-        )
-        if not res.ok:
-            s.status = Status.ERROR.value
-            s.message = res.message
-            s.touch()
-            self._log_event("ERROR", f"Entry failed for '{s.name}': {res.message}", s)
-            return
-        s.status = Status.ENTERED.value
-        s.entry_order_id = res.order_id
-        s.avg_entry_price = res.avg_price or ltp
-        s.touch()
-        self._add_mark(s.id, "ENTRY", s.avg_entry_price, txn)
-        self._log_event("ENTRY", f"{txn} {s.quantity} {s.tradingsymbol} @ {s.avg_entry_price} "
-                                 f"(SL {s.stoploss} / TGT {s.target})", s)
+        s.message = "Placing entry order…"
+        self._submit(s.id, lambda: self._enter_setup_job(s, txn, ltp))
 
-        # Live: rest the stop-loss and target on the exchange so they survive
-        # even if this app stops. If placement fails, we fall back to software.
-        if self.native_exits:
-            self._place_native_exits(s)
+    def _enter_setup_job(self, s: Setup, txn: str, ltp: float) -> None:
+        q, avg, msg, oid = self._fill_order(
+            exchange=s.exchange, tradingsymbol=s.tradingsymbol, txn=txn, qty=s.quantity,
+            product=s.product, ltp=ltp, tag=s.id)
+        with self._lock:
+            if q <= 0:
+                s.status = Status.ERROR.value
+                s.message = f"Entry not filled: {msg}"
+                s.touch()
+                self._log_event("ERROR", f"Entry failed for '{s.name}': {msg}", s)
+                self._persist()
+                return
+            if q < s.quantity:   # partial fill: track exactly what we hold
+                self._log_event("WARN", f"'{s.name}': only {q} of {s.quantity} filled ({msg}); "
+                                        f"managing {q}.", s)
+                s.quantity = q
+            s.status = Status.ENTERED.value
+            s.entry_order_id = oid
+            s.avg_entry_price = round(avg or ltp, 4)
+            s.message = ""
+            s.touch()
+            self._add_mark(s.id, "ENTRY", s.avg_entry_price, txn)
+            self._log_event("ENTRY", f"{txn} {s.quantity} {s.tradingsymbol} @ {s.avg_entry_price} "
+                                     f"(SL {s.stoploss} / TGT {s.target})", s)
+            # Live: rest the stop-loss and target on the exchange so they survive
+            # even if this app stops. If placement fails, we fall back to software.
+            if self.native_exits:
+                self._place_native_exits(s)
+            self._persist()
 
     def _place_native_exits(self, s: Setup) -> None:
         exit_txn = "SELL" if s.direction == Direction.LONG.value else "BUY"
@@ -742,16 +939,39 @@ class TradingEngine:
                         self._persist()
 
     def _exit_position(self, s: Setup, ltp: float, reason: str) -> None:
+        """Queue the exit of a single trade (runs on the order worker)."""
+        if s.id in self._busy or s.status != Status.ENTERED.value:
+            return
+        s.message = "Placing exit order…"
+        self._submit(s.id, lambda: self._exit_position_job(s, ltp, reason))
+
+    def _exit_position_job(self, s: Setup, ltp: float, reason: str) -> None:
         # If exits are resting on the exchange, pull them before a manual/market exit.
         if s.native_exits or s.sl_order_id or s.target_order_id:
-            self._cancel_native(s)
+            with self._lock:
+                self._cancel_native(s)
         txn = "SELL" if s.direction == Direction.LONG.value else "BUY"
-        res = self.broker.place_order(
-            exchange=s.exchange, tradingsymbol=s.tradingsymbol,
-            transaction_type=txn, quantity=s.quantity, product=s.product,
-            order_type="MARKET", last_price=ltp, tag=s.id,
-        )
-        exit_price = res.avg_price or ltp
+        with self._lock:
+            ltp = s.last_price or ltp
+        done, avg, msg, oid = self._close_qty(
+            exchange=s.exchange, tradingsymbol=s.tradingsymbol, txn=txn, qty=s.quantity,
+            product=s.product, ltp=ltp, tag=s.id)
+        with self._lock:
+            if done < s.quantity:
+                s.quantity -= done            # what is still open, so a retry closes only that
+                s.message = (f"Exit incomplete: {s.quantity} still open ({msg}). Close it in Kite "
+                             f"or press Close now to retry.")
+                s.touch()
+                self._log_event("RISK", f"'{s.name}': exit incomplete, {s.quantity} still open ({msg}).", s)
+                self._persist()
+                return
+            s.message = ""
+            self._finish_position_close(s, avg or ltp, oid, reason, txn)
+            self._persist()
+
+    def _finish_position_close(self, s: Setup, exit_price: float, order_id: str,
+                               reason: str, txn: str) -> None:
+        res = OrderResult(ok=True, order_id=order_id, avg_price=exit_price)
         if s.direction == Direction.LONG.value:
             pnl = (exit_price - s.avg_entry_price) * s.quantity
         else:
@@ -783,7 +1003,11 @@ class TradingEngine:
             self.kill_switch()
 
     def _open_count(self) -> int:
-        return sum(1 for s in self._setups.values() if s.status == Status.ENTERED.value)
+        # entries still being filled count too, so simultaneous triggers can't
+        # push past the max-open-positions limit
+        return sum(1 for s in self._setups.values()
+                   if s.status == Status.ENTERED.value
+                   or (s.status == Status.PENDING.value and s.id in self._busy))
 
     # ------------------------------------------------------------------ #
     #  state snapshot for the dashboard
@@ -979,8 +1203,8 @@ class TradingEngine:
 
     def snapshot(self) -> dict:
         with self._lock:
-            setups = [s.to_dict() for s in self._setups.values()]
-            strategies = [st.to_dict() for st in self._strategies.values()]
+            setups = [dict(s.to_dict(), busy=s.id in self._busy) for s in self._setups.values()]
+            strategies = [dict(st.to_dict(), busy=st.id in self._busy) for st in self._strategies.values()]
         open_pnl = sum(s["pnl"] for s in setups if s["status"] == Status.ENTERED.value)
         open_pnl += sum(st["pnl"] for st in strategies
                         if st["status"] == StrategyStatus.ENTERED.value)
