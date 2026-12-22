@@ -1,0 +1,374 @@
+"""FastAPI application: wires the engine, broker, and market feed together and
+serves the web dashboard + JSON API.
+
+Run with:   python -m app.main       (or)   uvicorn app.main:app
+"""
+from __future__ import annotations
+
+import logging
+import os
+
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+
+from .broker import kite_session
+from .broker.kite_broker import KiteBroker
+from .broker.paper_broker import PaperBroker
+from .config import SETTINGS
+from .engine.engine import TradingEngine
+from .engine.models import EXCHANGES, ORDER_TYPES, PRODUCTS, Setup
+from .engine.strategies import (STRATEGY_KINDS, Strategy, build_calendar_straddle,
+                                build_short_straddle)
+from .market.instruments import InstrumentResolver
+from .market.ticker import KiteLiveTicker, SimulatedTicker
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("main")
+
+_HERE = os.path.dirname(__file__)
+_STATIC_DIR = os.path.join(_HERE, "static")
+
+app = FastAPI(title="Zerodha Trading Agent")
+
+# --------------------------------------------------------------------------- #
+#  Bootstrap: choose broker + feed based on mode and available credentials
+# --------------------------------------------------------------------------- #
+ENGINE: TradingEngine
+KITE_DATA = None   # authed KiteConnect, set only when live quotes are permitted
+
+
+def _bootstrap() -> TradingEngine:
+    global KITE_DATA
+    kite = None
+    use_live_data = False          # real quotes / tick stream (needs data subscription)
+    use_live_instruments = False   # real contract master (strikes/expiries/tokens)
+
+    if SETTINGS.has_credentials:
+        try:
+            kite = kite_session.authed_kite(SETTINGS.api_key, SETTINGS.access_token)
+            kite.profile()  # validate the token (login/session access)
+            # The instrument master (contracts, strikes, expiries) is available with
+            # just a valid login — no data subscription needed. Probe it separately
+            # from live quotes so we can use REAL contracts even when prices are not
+            # permitted.
+            try:
+                kite.instruments("NFO")
+                use_live_instruments = True
+                log.info("Real instrument master available (contracts/strikes/expiries).")
+            except Exception as inst_exc:  # noqa: BLE001
+                log.warning("Instrument master not available (%s); using synthetic contracts.", inst_exc)
+            # Live quotes / streaming need the paid data subscription. Probe it so we
+            # fail fast to simulated prices instead of looping on a 403 websocket.
+            try:
+                kite.ltp(["NSE:INFY"])
+                use_live_data = True
+                log.info("Market data permitted; using LIVE prices.")
+            except Exception as data_exc:  # noqa: BLE001
+                log.warning(
+                    "Market data not permitted (%s) — likely no Kite Connect data "
+                    "subscription. Using SIMULATED prices on real contracts.", data_exc)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Kite credentials present but invalid (%s). Falling back to simulated data.", exc)
+            kite = None
+            use_live_instruments = False
+
+    # Broker selection: only send REAL orders when explicitly in live mode AND
+    # authed AND market data is available (no data => orders would fire blind).
+    if SETTINGS.is_live and kite is not None and use_live_data:
+        broker = KiteBroker(kite, max_order_value=SETTINGS.max_order_value)
+        log.warning("LIVE TRADING MODE: real orders will be placed! "
+                    "Per-order value cap: Rs.%s", SETTINGS.max_order_value or "disabled")
+    else:
+        broker = PaperBroker()
+        if SETTINGS.is_live:
+            log.warning("TRADING_MODE=live but credentials/data unavailable -> staying on PAPER broker.")
+
+    # Resolver uses the REAL contract master whenever it's available (even if only
+    # prices are simulated), so strikes/expiries/symbols are accurate.
+    resolver = InstrumentResolver(kite=kite if use_live_instruments else None)
+
+    engine_holder = {}
+
+    def on_tick(token: int, ltp: float) -> None:
+        eng = engine_holder.get("engine")
+        if eng is not None:
+            eng.on_tick(token, ltp)
+
+    if use_live_data:
+        ticker = KiteLiveTicker(SETTINGS.api_key, SETTINGS.access_token, on_tick)
+    else:
+        ticker = SimulatedTicker(on_tick, interval=1.0)
+        log.info("Using SimulatedTicker (offline random-walk prices).")
+
+    engine = TradingEngine(
+        broker=broker,
+        resolver=resolver,
+        ticker=ticker,
+        daily_max_loss=SETTINGS.daily_max_loss,
+        max_open_positions=SETTINGS.max_open_positions,
+        mode="live" if isinstance(broker, KiteBroker) else "paper",
+    )
+    engine.live_instruments = use_live_instruments
+    engine.live_prices = use_live_data
+    KITE_DATA = kite if use_live_data else None
+    engine_holder["engine"] = engine
+    ticker.start()
+    return engine
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    global ENGINE
+    ENGINE = _bootstrap()
+
+
+# --------------------------------------------------------------------------- #
+#  Dashboard page
+# --------------------------------------------------------------------------- #
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    with open(os.path.join(_STATIC_DIR, "index.html"), "r", encoding="utf-8") as fh:
+        html = fh.read()
+    # Cache-bust: stamp each asset URL with its file mtime so the browser
+    # fetches a fresh copy whenever the file changes (no more Ctrl+F5).
+    for asset in ("style.css", "app.js"):
+        try:
+            v = int(os.path.getmtime(os.path.join(_STATIC_DIR, asset)))
+        except OSError:
+            v = 0
+        html = html.replace(f'"/static/{asset}"', f'"/static/{asset}?v={v}"')
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+
+app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
+
+
+# --------------------------------------------------------------------------- #
+#  JSON API
+# --------------------------------------------------------------------------- #
+@app.get("/api/state")
+def api_state() -> JSONResponse:
+    return JSONResponse(ENGINE.snapshot())
+
+
+@app.get("/api/meta")
+def api_meta() -> JSONResponse:
+    return JSONResponse({
+        "exchanges": EXCHANGES,
+        "products": PRODUCTS,
+        "order_types": ORDER_TYPES,
+        "mode": ENGINE.mode,
+    })
+
+
+@app.get("/api/underlyings")
+def api_underlyings(request: Request) -> JSONResponse:
+    exch = request.query_params.get("exchange", "NFO")
+    return JSONResponse({
+        "exchange": exch,
+        "underlyings": ENGINE.resolver.underlyings(exch),       # flat (back-compat)
+        "groups": ENGINE.resolver.underlyings_grouped(exch),    # categorised
+    })
+
+
+@app.get("/api/option_chain")
+def api_option_chain(request: Request) -> JSONResponse:
+    underlying = request.query_params.get("underlying", "")
+    exch = request.query_params.get("exchange", "NFO")
+    if not underlying:
+        return JSONResponse({"ok": False, "message": "underlying is required"}, status_code=400)
+    return JSONResponse(ENGINE.resolver.option_chain(underlying, exch))
+
+
+# Index option underlyings -> their cash-index quote symbol on Kite.
+_INDEX_SPOT = {
+    "NIFTY": "NSE:NIFTY 50",
+    "BANKNIFTY": "NSE:NIFTY BANK",
+    "FINNIFTY": "NSE:NIFTY FIN SERVICE",
+    "MIDCPNIFTY": "NSE:NIFTY MID SELECT",
+    "NIFTYNXT50": "NSE:NIFTY NEXT 50",
+    "SENSEX": "BSE:SENSEX",
+    "BANKEX": "BSE:BANKEX",
+    "SENSEX50": "BSE:SENSEX50",
+}
+
+
+@app.get("/api/spot")
+def api_spot(request: Request) -> JSONResponse:
+    """Current price of an option underlying, used to pick the ATM strike.
+
+    Index -> cash index quote; stock -> NSE/BSE cash quote; currency and
+    commodity -> nearest-expiry future. Needs live quotes (Kite Connect data
+    subscription); otherwise returns price=None so the UI asks the user.
+    """
+    und = (request.query_params.get("underlying") or "").upper()
+    exch = (request.query_params.get("exchange") or "NFO").upper()
+    if not und:
+        return JSONResponse({"price": None, "reason": "underlying is required"}, status_code=400)
+    if und in _INDEX_SPOT:
+        sym = _INDEX_SPOT[und]
+    elif exch in ("CDS", "BCD", "MCX"):
+        fut = ENGINE.resolver.nearest_future(und, exch)
+        sym = f"{exch}:{fut}" if fut else None
+    else:
+        sym = f"{'BSE' if exch == 'BFO' else 'NSE'}:{und}"
+    if KITE_DATA is None or not sym:
+        return JSONResponse({"price": None, "symbol": sym,
+                             "reason": "live quotes not available (no Kite data subscription)"})
+    try:
+        q = KITE_DATA.ltp([sym])
+        price = float(q[sym]["last_price"])
+        return JSONResponse({"price": price, "symbol": sym, "source": "live"})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"price": None, "symbol": sym, "reason": str(exc)})
+
+
+@app.post("/api/setups")
+async def api_add_setup(request: Request) -> JSONResponse:
+    body = await request.json()
+    setup = Setup.from_dict(body)
+    ok, msg = ENGINE.add_setup(setup)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+@app.put("/api/setups/{setup_id}")
+async def api_update_setup(setup_id: str, request: Request) -> JSONResponse:
+    body = await request.json()
+    ok, msg = ENGINE.update_setup(setup_id, body)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+@app.delete("/api/setups/{setup_id}")
+def api_delete_setup(setup_id: str) -> JSONResponse:
+    ok, msg = ENGINE.remove_setup(setup_id)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+@app.post("/api/setups/{setup_id}/close")
+def api_close_setup(setup_id: str) -> JSONResponse:
+    ok, msg = ENGINE.close_setup_now(setup_id)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+@app.get("/api/chart/{setup_id}")
+def api_chart(setup_id: str) -> JSONResponse:
+    data = ENGINE.chart_data(setup_id)
+    if data is None:
+        return JSONResponse({"ok": False, "message": "not found"}, status_code=404)
+    return JSONResponse(data)
+
+
+@app.get("/api/equity")
+def api_equity() -> JSONResponse:
+    return JSONResponse(ENGINE.equity_curve())
+
+
+@app.get("/api/trades")
+def api_trades() -> JSONResponse:
+    return JSONResponse(ENGINE.trade_history())
+
+
+@app.get("/api/strategy_candles/{strat_id}")
+def api_strategy_candles(strat_id: str) -> JSONResponse:
+    data = ENGINE.strategy_leg_candles(strat_id)
+    if data is None:
+        return JSONResponse({"ok": False, "message": "not found"}, status_code=404)
+    return JSONResponse(data)
+
+
+@app.get("/api/strategy_chart/{strat_id}")
+def api_strategy_chart(strat_id: str) -> JSONResponse:
+    data = ENGINE.strategy_chart_data(strat_id)
+    if data is None:
+        return JSONResponse({"ok": False, "message": "not found"}, status_code=404)
+    return JSONResponse(data)
+
+
+@app.post("/api/strategies")
+async def api_add_strategy(request: Request) -> JSONResponse:
+    body = await request.json()
+    kind = (body.get("kind") or "calendar_straddle").lower()
+    if kind == "calendar_straddle":
+        strat = build_calendar_straddle(body)
+    elif kind == "short_straddle":
+        strat = build_short_straddle(body)
+    else:
+        strat = Strategy.from_dict(body)
+    ok, msg = ENGINE.add_strategy(strat)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+@app.delete("/api/strategies/{strat_id}")
+def api_delete_strategy(strat_id: str) -> JSONResponse:
+    ok, msg = ENGINE.remove_strategy(strat_id)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+@app.post("/api/strategies/{strat_id}/close")
+def api_close_strategy(strat_id: str) -> JSONResponse:
+    ok, msg = ENGINE.close_strategy_now(strat_id)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+@app.post("/api/control/{action}")
+def api_control(action: str) -> JSONResponse:
+    action = action.lower()
+    if action == "start":
+        ENGINE.start()
+    elif action == "pause":
+        ENGINE.pause()
+    elif action == "kill":
+        ENGINE.kill_switch()
+    elif action == "reset-kill":
+        ENGINE.reset_kill()
+    else:
+        return JSONResponse({"ok": False, "message": "unknown action"}, status_code=400)
+    return JSONResponse({"ok": True, "message": action})
+
+
+# --------------------------------------------------------------------------- #
+#  Kite login flow (live mode only)
+# --------------------------------------------------------------------------- #
+@app.get("/kite/login")
+def kite_login() -> RedirectResponse:
+    if not SETTINGS.api_key:
+        return JSONResponse({"ok": False, "message": "KITE_API_KEY not set in .env"}, status_code=400)
+    return RedirectResponse(kite_session.login_url(SETTINGS.api_key))
+
+
+@app.get("/kite/callback")
+def kite_callback(request_token: str = "", status: str = "") -> HTMLResponse:
+    """Zerodha redirects here after login. Set this URL as your app's redirect URL."""
+    if not request_token:
+        return HTMLResponse("<h3>Login failed: no request_token.</h3>", status_code=400)
+    try:
+        token = kite_session.exchange_token(SETTINGS.api_key, SETTINGS.api_secret, request_token)
+        kite_session.save_access_token(token)
+        return HTMLResponse(
+            "<h3>Login successful. Access token saved.</h3>"
+            "<p>Restart the agent to connect the live feed, or keep running in paper mode.</p>"
+            '<p><a href="/">Back to dashboard</a></p>'
+        )
+    except Exception as exc:  # noqa: BLE001
+        return HTMLResponse(f"<h3>Token exchange failed:</h3><pre>{exc}</pre>", status_code=400)
+
+
+# --------------------------------------------------------------------------- #
+#  Entry point
+# --------------------------------------------------------------------------- #
+def run() -> None:
+    import uvicorn
+    uvicorn.run(
+        "app.main:app",
+        host=SETTINGS.dashboard_host,
+        port=SETTINGS.dashboard_port,
+        reload=False,
+    )
+
+
+if __name__ == "__main__":
+    run()

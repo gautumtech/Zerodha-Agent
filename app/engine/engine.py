@@ -1,0 +1,948 @@
+"""The trading engine.
+
+Responsibilities:
+  * hold the list of user setups
+  * on every price tick, move each setup through its lifecycle
+      PENDING -> ENTERED -> CLOSED   (plus CANCELLED / ERROR)
+  * enforce risk controls: global kill-switch, daily max loss, max open positions
+  * compute live P&L
+
+Entry / stop-loss / target are managed in software (the engine watches the LTP
+and acts). This is simple and works identically for paper and live, but note:
+if the agent process dies while a live position is open, the software stop-loss
+is NOT protecting you. See README "Software vs native stop-loss".
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import logging
+import threading
+import time
+from collections import deque
+from typing import Deque, Dict, List, Optional
+
+from ..broker.base import Broker
+from ..market import hours
+from ..market.instruments import InstrumentResolver
+from ..store import storage
+from . import charges as charges_mod
+from .models import Direction, EntryCondition, Setup, Status
+from .strategies import LegAction, Strategy, StrategyStatus
+
+log = logging.getLogger("engine")
+
+
+class TradingEngine:
+    def __init__(
+        self,
+        broker: Broker,
+        resolver: InstrumentResolver,
+        ticker,
+        *,
+        daily_max_loss: float,
+        max_open_positions: int,
+        mode: str,
+    ):
+        self.broker = broker
+        self.resolver = resolver
+        self.ticker = ticker
+        self.daily_max_loss = daily_max_loss
+        self.max_open_positions = max_open_positions
+        self.mode = mode
+
+        self._lock = threading.RLock()
+        self._setups: Dict[str, Setup] = {}
+        self._by_token: Dict[int, List[str]] = {}   # token -> [setup_id,...]
+        self._prices: Dict[int, float] = {}
+
+        # multi-leg option strategies (e.g. calendar straddle)
+        self._strategies: Dict[str, Strategy] = {}
+        self._strat_by_token: Dict[int, List[tuple[str, int]]] = {}  # token -> [(strat_id, leg_idx)]
+
+        # charting history
+        self._price_hist: Dict[int, Deque[tuple]] = {}            # token -> deque[(ts, price)]
+        self._marks: Dict[str, List[dict]] = {}                   # id -> [{ts, price, kind, reason}]
+        self._equity: Deque[dict] = deque(maxlen=1800)            # [{ts, realised, open, total}]
+        self._strat_pnl_hist: Dict[str, Deque[tuple]] = {}        # strat_id -> deque[(ts, pnl)]
+        self._strat_leg_hist: Dict[str, Deque[tuple]] = {}        # strat_id -> deque[(ts, [leg_pnl,...])]
+        self._hist_max = 1800                                     # ~30 min at 1s per token
+        self._candle_interval = 5                                 # seconds per OHLC candle
+
+        # risk / control state
+        self.running = False          # is the engine acting on ticks?
+        self.killed = False           # hard stop for the day
+        self.enforce_market_hours = True   # only act during real session hours (IST)
+        self.live_instruments = False      # using the real contract master?
+        self.live_prices = False           # using real quotes/ticks? (else simulated)
+        self.realised_pnl = 0.0
+        self.events: List[dict] = []  # recent activity log for the dashboard
+        self.trades: List[dict] = storage.load_trades()  # closed-trade ledger (newest first)
+
+        # Does the broker rest SL/target on the exchange? (live Kite = yes)
+        self.native_exits = bool(getattr(broker, "supports_native_exits", False))
+
+        # load persisted setups
+        for s in storage.load_setups():
+            self._register(s)
+        # load persisted strategies
+        for st in storage.load_strategies():
+            self._register_strategy(st)
+
+        # Background reconciler: watches native exit orders on the exchange and
+        # applies fills / OCO-cancels the sibling. Only runs in native mode.
+        self._recon_stop = threading.Event()
+        if self.native_exits:
+            t = threading.Thread(target=self._reconcile_loop, daemon=True)
+            t.start()
+
+        # Equity-curve sampler (records total P&L over time for the chart).
+        self._sampler_stop = threading.Event()
+        threading.Thread(target=self._equity_loop, daemon=True).start()
+
+    # ------------------------------------------------------------------ #
+    #  activity log
+    # ------------------------------------------------------------------ #
+    def _log_event(self, kind: str, msg: str, setup: Optional[Setup] = None) -> None:
+        evt = {
+            "ts": time.time(),
+            "kind": kind,
+            "msg": msg,
+            "setup_id": setup.id if setup else "",
+            "symbol": setup.tradingsymbol if setup else "",
+        }
+        self.events.insert(0, evt)
+        del self.events[200:]
+        log.info("[%s] %s", kind, msg)
+
+    # ------------------------------------------------------------------ #
+    #  closed-trade ledger (trade history)
+    # ------------------------------------------------------------------ #
+    def _entry_ts_of(self, owner_id: str) -> Optional[float]:
+        for m in self._marks.get(owner_id, []):
+            if m.get("kind") == "ENTRY":
+                return m.get("ts")
+        return None
+
+    def _record_trade(self, rec: dict) -> None:
+        """Append one completed trade to the ledger and persist it."""
+        rec.setdefault("exit_time", round(time.time(), 1))
+        rec["entry_time"] = self._entry_ts_of(rec.get("id", ""))
+        self.trades.insert(0, rec)
+        del self.trades[1000:]
+        try:
+            storage.save_trades(self.trades)
+        except Exception:  # noqa: BLE001 - never let persistence crash a trade exit
+            log.exception("could not persist trade ledger")
+
+    def trade_history(self) -> dict:
+        """The trade ledger plus summary stats, for the dashboard."""
+        t = self.trades
+        wins = [x for x in t if x["pnl"] > 0]
+        losses = [x for x in t if x["pnl"] < 0]
+        gross = round(sum(x["pnl"] for x in t), 2)
+        total_charges = round(sum(x.get("charges", 0) or 0 for x in t), 2)
+        return {
+            "trades": t[:200],
+            "stats": {
+                "count": len(t),
+                "wins": len(wins),
+                "losses": len(losses),
+                "win_rate": round(100 * len(wins) / len(t), 1) if t else 0.0,
+                "gross_pnl": gross,
+                "total_charges": total_charges,
+                "net_pnl": round(gross - total_charges, 2),
+                "best": round(max((x["pnl"] for x in t), default=0.0), 2),
+                "worst": round(min((x["pnl"] for x in t), default=0.0), 2),
+            },
+        }
+
+    # ------------------------------------------------------------------ #
+    #  setup management
+    # ------------------------------------------------------------------ #
+    def _register(self, setup: Setup) -> None:
+        if setup.instrument_token is None:
+            setup.instrument_token = self.resolver.resolve(setup.exchange, setup.tradingsymbol)
+        self._setups[setup.id] = setup
+        if setup.instrument_token is not None:
+            self._by_token.setdefault(setup.instrument_token, [])
+            if setup.id not in self._by_token[setup.instrument_token]:
+                self._by_token[setup.instrument_token].append(setup.id)
+            # make sure the feed watches this token
+            self.ticker.seed_price(setup.instrument_token, setup.entry_price)
+            self.ticker.subscribe([setup.instrument_token])
+
+    def add_setup(self, setup: Setup) -> tuple[bool, str]:
+        err = setup.validate()
+        if err:
+            return False, err
+        token = self.resolver.resolve(setup.exchange, setup.tradingsymbol)
+        if token is None:
+            return False, f"Could not find {setup.exchange}:{setup.tradingsymbol}. Check the symbol."
+        setup.instrument_token = token
+        with self._lock:
+            self._register(setup)
+            self._persist()
+        self._log_event("SETUP_ADDED", f"Added '{setup.name}' {setup.tradingsymbol}", setup)
+        return True, setup.id
+
+    def update_setup(self, setup_id: str, fields: dict) -> tuple[bool, str]:
+        with self._lock:
+            s = self._setups.get(setup_id)
+            if not s:
+                return False, "Setup not found."
+            if s.status == Status.ENTERED.value:
+                # Don't allow editing core params of a live/open position.
+                allowed = {"enabled", "name", "trailing_sl_points", "stoploss", "target"}
+                fields = {k: v for k, v in fields.items() if k in allowed}
+            for k, v in fields.items():
+                if hasattr(s, k):
+                    setattr(s, k, v)
+            s.touch()
+            err = s.validate() if s.status == Status.PENDING.value else None
+            if err:
+                return False, err
+            self._persist()
+        return True, "updated"
+
+    def remove_setup(self, setup_id: str) -> tuple[bool, str]:
+        with self._lock:
+            s = self._setups.get(setup_id)
+            if not s:
+                return False, "Setup not found."
+            if s.status == Status.ENTERED.value:
+                return False, "Cannot delete a setup with an open position. Close it first."
+            token = s.instrument_token
+            self._setups.pop(setup_id, None)
+            if token in self._by_token:
+                self._by_token[token] = [i for i in self._by_token[token] if i != setup_id]
+            self._persist()
+        self._log_event("SETUP_REMOVED", f"Removed '{s.name}'", s)
+        return True, "removed"
+
+    def _persist(self) -> None:
+        storage.save_setups(list(self._setups.values()))
+
+    # ------------------------------------------------------------------ #
+    #  multi-leg strategy management
+    # ------------------------------------------------------------------ #
+    def _register_strategy(self, strat: Strategy) -> None:
+        self._strategies[strat.id] = strat
+        for idx, leg in enumerate(strat.legs):
+            if leg.instrument_token is None:
+                leg.instrument_token = self.resolver.resolve(leg.exchange, leg.tradingsymbol)
+            if leg.instrument_token is not None:
+                self._strat_by_token.setdefault(leg.instrument_token, [])
+                if (strat.id, idx) not in self._strat_by_token[leg.instrument_token]:
+                    self._strat_by_token[leg.instrument_token].append((strat.id, idx))
+                self.ticker.seed_price(leg.instrument_token, 100.0)
+                self.ticker.subscribe([leg.instrument_token])
+
+    def add_strategy(self, strat: Strategy) -> tuple[bool, str]:
+        err = strat.validate()
+        if err:
+            return False, err
+        for leg in strat.legs:
+            token = self.resolver.resolve(leg.exchange, leg.tradingsymbol)
+            if token is None:
+                return False, f"Could not find {leg.exchange}:{leg.tradingsymbol}. Check the symbol."
+            leg.instrument_token = token
+        with self._lock:
+            self._register_strategy(strat)
+            self._persist_strategies()
+        self._log_event("STRAT_ADDED", f"Added strategy '{strat.name}' "
+                                       f"({strat.kind}, {len(strat.legs)} legs)")
+        return True, strat.id
+
+    def remove_strategy(self, strat_id: str) -> tuple[bool, str]:
+        with self._lock:
+            st = self._strategies.get(strat_id)
+            if not st:
+                return False, "Strategy not found."
+            if st.status == StrategyStatus.ENTERED.value:
+                return False, "Cannot delete a strategy with an open position. Close it first."
+            for idx, leg in enumerate(st.legs):
+                lst = self._strat_by_token.get(leg.instrument_token, [])
+                self._strat_by_token[leg.instrument_token] = [p for p in lst if p != (strat_id, idx)]
+            self._strategies.pop(strat_id, None)
+            self._persist_strategies()
+        self._log_event("STRAT_REMOVED", f"Removed strategy '{st.name}'")
+        return True, "removed"
+
+    def close_strategy_now(self, strat_id: str) -> tuple[bool, str]:
+        with self._lock:
+            st = self._strategies.get(strat_id)
+            if not st:
+                return False, "Strategy not found."
+            if st.status != StrategyStatus.ENTERED.value:
+                return False, "No open position to close."
+            self._exit_strategy(st, "MANUAL")
+            self._persist_strategies()
+        return True, "closed"
+
+    def _persist_strategies(self) -> None:
+        storage.save_strategies(list(self._strategies.values()))
+
+    def _enter_strategy(self, st: Strategy) -> None:
+        """Place all legs of the basket. All-or-nothing on a best-effort basis."""
+        placed = []
+        for leg in st.legs:
+            res = self.broker.place_order(
+                exchange=leg.exchange, tradingsymbol=leg.tradingsymbol,
+                transaction_type=leg.action, quantity=leg.quantity,
+                product=leg.product, order_type=st.order_type,
+                price=leg.last_price or None, last_price=leg.last_price, tag=st.id,
+            )
+            if not res.ok:
+                # roll back whatever we already placed
+                self._log_event("ERROR", f"Leg entry failed for '{st.name}' "
+                                         f"({leg.tradingsymbol}): {res.message}")
+                for done_leg in placed:
+                    rev = "SELL" if done_leg.action == LegAction.BUY.value else "BUY"
+                    self.broker.place_order(
+                        exchange=done_leg.exchange, tradingsymbol=done_leg.tradingsymbol,
+                        transaction_type=rev, quantity=done_leg.quantity,
+                        product=done_leg.product, order_type="MARKET",
+                        last_price=done_leg.last_price, tag=st.id,
+                    )
+                st.status = StrategyStatus.ERROR.value
+                st.message = f"Entry failed on {leg.tradingsymbol}: {res.message}"
+                st.touch()
+                return
+            leg.entry_price = res.avg_price or leg.last_price
+            leg.entry_order_id = res.order_id
+            placed.append(leg)
+
+        st.status = StrategyStatus.ENTERED.value
+        st.compute_entry_cost()
+        st.recompute_pnl()
+        st.touch()
+        self._add_mark(st.id, "ENTRY", 0.0, "basket")
+        net = "debit" if st.entry_cost >= 0 else "credit"
+        self._log_event("STRAT_ENTRY", f"Entered '{st.name}' ({len(st.legs)} legs) | "
+                                       f"net {net} Rs.{abs(st.entry_cost):,.2f}")
+
+    def _exit_strategy(self, st: Strategy, reason: str) -> None:
+        realised = 0.0
+        for leg in st.legs:
+            rev = "SELL" if leg.action == LegAction.BUY.value else "BUY"
+            res = self.broker.place_order(
+                exchange=leg.exchange, tradingsymbol=leg.tradingsymbol,
+                transaction_type=rev, quantity=leg.quantity, product=leg.product,
+                order_type="MARKET", last_price=leg.last_price, tag=st.id,
+            )
+            leg.exit_price = res.avg_price or leg.last_price
+            leg.exit_order_id = res.order_id
+            realised += leg.leg_pnl(leg.exit_price)
+        st.status = StrategyStatus.CLOSED.value
+        st.exit_reason = reason
+        st.pnl = round(realised, 2)
+        st.touch()
+        self.realised_pnl = round(self.realised_pnl + st.pnl, 2)
+        self._add_mark(st.id, "EXIT", st.pnl, reason)
+        charges = self._basket_charges(st)
+        self._record_trade({
+            "kind": "strategy", "id": st.id, "name": st.name,
+            "symbol": f"{st.underlying} ({st.kind})", "side": "BASKET",
+            "qty": sum(l.quantity for l in st.legs),
+            "entry_price": st.entry_cost, "exit_price": None,
+            "pnl": st.pnl, "reason": reason,
+            "charges": charges["total"], "net_pnl": round(st.pnl - charges["total"], 2),
+        })
+        self._log_event("STRAT_EXIT", f"{reason}: closed '{st.name}' | P&L {st.pnl:+.2f} "
+                                      f"| day {self.realised_pnl:+.2f}")
+        if self.realised_pnl <= -abs(self.daily_max_loss):
+            self._log_event("RISK", f"Daily max loss {self.daily_max_loss} hit. Kill-switch.")
+            self.kill_switch()
+
+    # ------------------------------------------------------------------ #
+    #  controls
+    # ------------------------------------------------------------------ #
+    def start(self) -> None:
+        if self.killed:
+            self._log_event("INFO", "Cannot start: kill-switch active. Reset it first.")
+            return
+        self.running = True
+        self._log_event("START", f"Engine started in {self.mode.upper()} mode.")
+
+    def pause(self) -> None:
+        self.running = False
+        self._log_event("PAUSE", "Engine paused. Open positions keep their SL/target watch.")
+
+    def kill_switch(self) -> None:
+        """Hard stop: pause acting, cancel all PENDING, and exit all OPEN positions now."""
+        with self._lock:
+            self.running = False
+            self.killed = True
+            for s in self._setups.values():
+                if s.status == Status.PENDING.value:
+                    s.status = Status.CANCELLED.value
+                    s.exit_reason = "KILL"
+                    s.touch()
+                elif s.status == Status.ENTERED.value:
+                    self._exit_position(s, s.last_price or s.avg_entry_price, "KILL")
+            for st in self._strategies.values():
+                if st.status == StrategyStatus.PENDING.value:
+                    st.status = StrategyStatus.CANCELLED.value
+                    st.exit_reason = "KILL"
+                    st.touch()
+                elif st.status == StrategyStatus.ENTERED.value:
+                    self._exit_strategy(st, "KILL")
+            self._persist()
+            self._persist_strategies()
+        self._log_event("KILL", "KILL-SWITCH activated: all pending cancelled, all positions closed.")
+
+    def reset_kill(self) -> None:
+        self.killed = False
+        self._log_event("INFO", "Kill-switch reset. Engine is paused; press Start to resume.")
+
+    def close_setup_now(self, setup_id: str) -> tuple[bool, str]:
+        with self._lock:
+            s = self._setups.get(setup_id)
+            if not s:
+                return False, "Setup not found."
+            if s.status != Status.ENTERED.value:
+                return False, "No open position to close."
+            self._exit_position(s, s.last_price or s.avg_entry_price, "MANUAL")
+            self._persist()
+        return True, "closed"
+
+    # ------------------------------------------------------------------ #
+    #  the hot path: price ticks
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _ist_hhmm_ge(hhmm: str) -> bool:
+        """True if the current IST time is at/after HH:MM."""
+        if not hhmm:
+            return False
+        try:
+            h, m = (int(x) for x in hhmm.split(":")[:2])
+        except (ValueError, AttributeError):
+            return False
+        now = hours.now_ist()
+        return (now.hour, now.minute) >= (h, m)
+
+    def _square_off_due(self, st) -> bool:
+        """True when a basket's scheduled square-off moment has arrived.
+
+        Combines square_off_date (optional) with square_off_time (optional):
+        - date set, today before it  -> not due yet (wait for the date)
+        - date set, today after it    -> due (safety: never hold past the date)
+        - on the date, or no date     -> due once square_off_time is reached
+        - no time at all              -> not due here (date path handled in
+          Strategy.should_exit)
+        """
+        sqd = getattr(st, "square_off_date", "") or ""
+        if sqd:
+            try:
+                d = _dt.date.fromisoformat(sqd)
+                today = hours.now_ist().date()
+                if today < d:
+                    return False
+                if today > d:
+                    return True
+            except ValueError:
+                pass
+        return bool(st.square_off_time) and self._ist_hhmm_ge(st.square_off_time)
+
+    def _exchange_for_token(self, token: int, ids, strat_pairs) -> str:
+        for sid in ids or []:
+            s = self._setups.get(sid)
+            if s is not None:
+                return s.exchange
+        for strat_id, leg_idx in strat_pairs or []:
+            st = self._strategies.get(strat_id)
+            if st is not None and leg_idx < len(st.legs):
+                return st.legs[leg_idx].exchange
+        return "NSE"
+
+    def on_tick(self, token: int, ltp: float) -> None:
+        ids = self._by_token.get(token)
+        strat_pairs = self._strat_by_token.get(token)
+        if not ids and not strat_pairs:
+            return
+        # Market-hours guard: outside the instrument's session, ignore the tick
+        # entirely — positions are held and P&L is frozen (no entry/exit).
+        if self.enforce_market_hours and not hours.is_open(
+                self._exchange_for_token(token, ids, strat_pairs)):
+            return
+        self._prices[token] = ltp
+        # record price history for charting
+        hist = self._price_hist.get(token)
+        if hist is None:
+            hist = self._price_hist[token] = deque(maxlen=self._hist_max)
+        hist.append((round(time.time(), 1), ltp))
+        with self._lock:
+            for sid in list(ids or []):
+                s = self._setups.get(sid)
+                if s is None:
+                    continue
+                s.last_price = ltp
+                self._update_unrealised(s, ltp)
+                if not self.running or self.killed or not s.enabled:
+                    continue
+                if s.status == Status.PENDING.value:
+                    self._maybe_enter(s, ltp)
+                elif s.status == Status.ENTERED.value:
+                    self._manage_open(s, ltp)
+
+            # strategies: update the matching leg(s), then manage the basket
+            for strat_id, leg_idx in list(strat_pairs or []):
+                st = self._strategies.get(strat_id)
+                if st is None or leg_idx >= len(st.legs):
+                    continue
+                st.legs[leg_idx].last_price = ltp
+                if st.status == StrategyStatus.ENTERED.value:
+                    st.recompute_pnl()
+                if not self.running or self.killed or not st.enabled:
+                    continue
+                if st.status == StrategyStatus.PENDING.value:
+                    # scheduled entry: wait until entry_time (IST) if one is set
+                    ready = (not st.entry_time) or self._ist_hhmm_ge(st.entry_time)
+                    if ready and all(l.last_price > 0 for l in st.legs):
+                        self._enter_strategy(st)
+                        self._persist_strategies()
+                elif st.status == StrategyStatus.ENTERED.value:
+                    # time-based square-off (end of day) takes priority
+                    if self._square_off_due(st):
+                        self._exit_strategy(st, "SQUAREOFF")
+                        self._persist_strategies()
+                    else:
+                        reason = st.should_exit()
+                        if reason:
+                            self._exit_strategy(st, reason)
+                            self._persist_strategies()
+
+    def _update_unrealised(self, s: Setup, ltp: float) -> None:
+        if s.status == Status.ENTERED.value and s.avg_entry_price > 0:
+            if s.direction == Direction.LONG.value:
+                s.pnl = round((ltp - s.avg_entry_price) * s.quantity, 2)
+            else:
+                s.pnl = round((s.avg_entry_price - ltp) * s.quantity, 2)
+
+    def _maybe_enter(self, s: Setup, ltp: float) -> None:
+        cond = s.entry_condition
+        triggered = (
+            (cond == EntryCondition.ABOVE.value and ltp >= s.entry_price)
+            or (cond == EntryCondition.BELOW.value and ltp <= s.entry_price)
+        )
+        if not triggered:
+            return
+
+        if self._open_count() >= self.max_open_positions:
+            self._log_event("RISK", f"Max open positions ({self.max_open_positions}) reached; "
+                                    f"skipping entry for '{s.name}'.", s)
+            return
+
+        txn = "BUY" if s.direction == Direction.LONG.value else "SELL"
+        res = self.broker.place_order(
+            exchange=s.exchange, tradingsymbol=s.tradingsymbol,
+            transaction_type=txn, quantity=s.quantity, product=s.product,
+            order_type=s.order_type, price=s.entry_price, last_price=ltp,
+            tag=s.id,
+        )
+        if not res.ok:
+            s.status = Status.ERROR.value
+            s.message = res.message
+            s.touch()
+            self._log_event("ERROR", f"Entry failed for '{s.name}': {res.message}", s)
+            return
+        s.status = Status.ENTERED.value
+        s.entry_order_id = res.order_id
+        s.avg_entry_price = res.avg_price or ltp
+        s.touch()
+        self._add_mark(s.id, "ENTRY", s.avg_entry_price, txn)
+        self._log_event("ENTRY", f"{txn} {s.quantity} {s.tradingsymbol} @ {s.avg_entry_price} "
+                                 f"(SL {s.stoploss} / TGT {s.target})", s)
+
+        # Live: rest the stop-loss and target on the exchange so they survive
+        # even if this app stops. If placement fails, we fall back to software.
+        if self.native_exits:
+            self._place_native_exits(s)
+
+    def _place_native_exits(self, s: Setup) -> None:
+        exit_txn = "SELL" if s.direction == Direction.LONG.value else "BUY"
+        sl = self.broker.place_stoploss(
+            exchange=s.exchange, tradingsymbol=s.tradingsymbol, transaction_type=exit_txn,
+            quantity=s.quantity, product=s.product, trigger_price=s.stoploss, tag=s.id,
+        )
+        tgt = self.broker.place_target(
+            exchange=s.exchange, tradingsymbol=s.tradingsymbol, transaction_type=exit_txn,
+            quantity=s.quantity, product=s.product, price=s.target, tag=s.id,
+        )
+        if sl.ok and tgt.ok:
+            s.sl_order_id = sl.order_id
+            s.target_order_id = tgt.order_id
+            s.native_exits = True
+            s.message = "SL + target resting on exchange"
+            self._log_event("NATIVE", f"Exchange SL ({s.stoploss}) + target ({s.target}) "
+                                      f"placed for '{s.name}'.", s)
+        else:
+            # Partial/failure: cancel whatever got placed, revert to software SL.
+            if sl.ok:
+                self.broker.cancel_order(sl.order_id)
+            if tgt.ok:
+                self.broker.cancel_order(tgt.order_id)
+            s.native_exits = False
+            s.message = f"Native exits failed ({sl.message or tgt.message}); using software SL."
+            self._log_event("WARN", f"Native exits failed for '{s.name}', "
+                                    f"software SL/target active instead.", s)
+
+    def _manage_open(self, s: Setup, ltp: float) -> None:
+        # When SL/target rest on the exchange, the exchange + reconciler own the
+        # exit. Don't also exit in software (that would double-fire).
+        if s.native_exits:
+            return
+
+        # Trailing stop-loss (optional)
+        if s.trailing_sl_points > 0:
+            if s.direction == Direction.LONG.value:
+                new_sl = round(ltp - s.trailing_sl_points, 2)
+                if new_sl > s.stoploss:
+                    s.stoploss = new_sl
+            else:
+                new_sl = round(ltp + s.trailing_sl_points, 2)
+                if new_sl < s.stoploss:
+                    s.stoploss = new_sl
+
+        if s.direction == Direction.LONG.value:
+            if ltp <= s.stoploss:
+                self._exit_position(s, ltp, "STOPLOSS")
+            elif ltp >= s.target:
+                self._exit_position(s, ltp, "TARGET")
+        else:  # SHORT
+            if ltp >= s.stoploss:
+                self._exit_position(s, ltp, "STOPLOSS")
+            elif ltp <= s.target:
+                self._exit_position(s, ltp, "TARGET")
+
+    def _cancel_native(self, s: Setup) -> None:
+        """Cancel any resting SL/target orders for this setup (best effort)."""
+        for oid_attr in ("sl_order_id", "target_order_id"):
+            oid = getattr(s, oid_attr, "")
+            if oid:
+                self.broker.cancel_order(oid)
+                setattr(s, oid_attr, "")
+        s.native_exits = False
+
+    def _close_from_native(self, s: Setup, reason: str, fill_price: float, order_id: str) -> None:
+        """A resting exit order filled on the exchange: record it and cancel the sibling."""
+        # cancel the sibling leg so we don't flip into a reverse position
+        sibling = s.target_order_id if order_id == s.sl_order_id else s.sl_order_id
+        if sibling:
+            self.broker.cancel_order(sibling)
+        s.sl_order_id = ""
+        s.target_order_id = ""
+        s.native_exits = False
+
+        if s.direction == Direction.LONG.value:
+            pnl = (fill_price - s.avg_entry_price) * s.quantity
+        else:
+            pnl = (s.avg_entry_price - fill_price) * s.quantity
+        s.status = Status.CLOSED.value
+        s.exit_price = round(fill_price, 2)
+        s.exit_order_id = order_id
+        s.exit_reason = reason
+        s.pnl = round(pnl, 2)
+        s.touch()
+        self.realised_pnl = round(self.realised_pnl + s.pnl, 2)
+        self._add_mark(s.id, "EXIT", s.exit_price, reason)
+        ch = self._setup_charges(s)
+        self._record_trade({
+            "kind": "setup", "id": s.id, "name": s.name,
+            "symbol": f"{s.exchange}:{s.tradingsymbol}", "side": s.direction,
+            "qty": s.quantity, "entry_price": round(s.avg_entry_price, 2),
+            "exit_price": s.exit_price, "pnl": s.pnl, "reason": reason,
+            "charges": ch["total"], "net_pnl": round(s.pnl - ch["total"], 2),
+        })
+        self._log_event("EXIT", f"{reason} (exchange): {s.tradingsymbol} @ {s.exit_price} "
+                                f"| P&L {s.pnl:+.2f} | day {self.realised_pnl:+.2f}", s)
+        if self.realised_pnl <= -abs(self.daily_max_loss):
+            self._log_event("RISK", f"Daily max loss {self.daily_max_loss} hit. Kill-switch.")
+            self.kill_switch()
+
+    def _reconcile_loop(self) -> None:
+        """Poll resting SL/target orders and apply fills. Runs in native mode only."""
+        while not self._recon_stop.wait(3.0):
+            # snapshot the setups to poll WITHOUT holding the lock during network calls
+            with self._lock:
+                pending = [(s.id, s.sl_order_id, s.target_order_id)
+                           for s in self._setups.values()
+                           if s.status == Status.ENTERED.value and s.native_exits]
+            for sid, sl_id, tgt_id in pending:
+                try:
+                    sl_st = self.broker.order_status(sl_id) if sl_id else None
+                    tgt_st = self.broker.order_status(tgt_id) if tgt_id else None
+                except Exception:  # noqa: BLE001
+                    continue
+                with self._lock:
+                    s = self._setups.get(sid)
+                    if s is None or s.status != Status.ENTERED.value:
+                        continue
+                    if sl_st and sl_st.is_complete:
+                        self._close_from_native(s, "STOPLOSS",
+                                                 sl_st.average_price or s.stoploss, sl_id)
+                        self._persist()
+                    elif tgt_st and tgt_st.is_complete:
+                        self._close_from_native(s, "TARGET",
+                                                 tgt_st.average_price or s.target, tgt_id)
+                        self._persist()
+
+    def _exit_position(self, s: Setup, ltp: float, reason: str) -> None:
+        # If exits are resting on the exchange, pull them before a manual/market exit.
+        if s.native_exits or s.sl_order_id or s.target_order_id:
+            self._cancel_native(s)
+        txn = "SELL" if s.direction == Direction.LONG.value else "BUY"
+        res = self.broker.place_order(
+            exchange=s.exchange, tradingsymbol=s.tradingsymbol,
+            transaction_type=txn, quantity=s.quantity, product=s.product,
+            order_type="MARKET", last_price=ltp, tag=s.id,
+        )
+        exit_price = res.avg_price or ltp
+        if s.direction == Direction.LONG.value:
+            pnl = (exit_price - s.avg_entry_price) * s.quantity
+        else:
+            pnl = (s.avg_entry_price - exit_price) * s.quantity
+
+        s.status = Status.CLOSED.value
+        s.exit_price = round(exit_price, 2)
+        s.exit_order_id = res.order_id
+        s.exit_reason = reason
+        s.pnl = round(pnl, 2)
+        s.touch()
+        self.realised_pnl = round(self.realised_pnl + s.pnl, 2)
+        self._add_mark(s.id, "EXIT", s.exit_price, reason)
+        ch = self._setup_charges(s)
+        self._record_trade({
+            "kind": "setup", "id": s.id, "name": s.name,
+            "symbol": f"{s.exchange}:{s.tradingsymbol}", "side": s.direction,
+            "qty": s.quantity, "entry_price": round(s.avg_entry_price, 2),
+            "exit_price": s.exit_price, "pnl": s.pnl, "reason": reason,
+            "charges": ch["total"], "net_pnl": round(s.pnl - ch["total"], 2),
+        })
+        self._log_event("EXIT", f"{reason}: {txn} {s.quantity} {s.tradingsymbol} @ {s.exit_price} "
+                                f"| P&L {s.pnl:+.2f} | day {self.realised_pnl:+.2f}", s)
+
+        # daily max-loss guard
+        if self.realised_pnl <= -abs(self.daily_max_loss):
+            self._log_event("RISK", f"Daily max loss {self.daily_max_loss} hit. Activating kill-switch.")
+            self.kill_switch()
+
+    def _open_count(self) -> int:
+        return sum(1 for s in self._setups.values() if s.status == Status.ENTERED.value)
+
+    # ------------------------------------------------------------------ #
+    #  state snapshot for the dashboard
+    # ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------ #
+    #  charting
+    # ------------------------------------------------------------------ #
+    def _add_mark(self, owner_id: str, kind: str, price: float, reason: str = "") -> None:
+        self._marks.setdefault(owner_id, []).append(
+            {"ts": round(time.time(), 1), "price": round(price, 2), "kind": kind, "reason": reason}
+        )
+
+    def _open_pnl_now(self) -> float:
+        op = sum(s.pnl for s in self._setups.values() if s.status == Status.ENTERED.value)
+        op += sum(st.pnl for st in self._strategies.values()
+                  if st.status == StrategyStatus.ENTERED.value)
+        return round(op, 2)
+
+    def _equity_loop(self) -> None:
+        while not self._sampler_stop.wait(2.0):
+            with self._lock:
+                ts = round(time.time(), 1)
+                op = self._open_pnl_now()
+                self._equity.append({
+                    "ts": ts, "realised": self.realised_pnl,
+                    "open": op, "total": round(self.realised_pnl + op, 2),
+                })
+                for st in self._strategies.values():
+                    if st.status == StrategyStatus.ENTERED.value:
+                        self._strat_pnl_hist.setdefault(
+                            st.id, deque(maxlen=self._hist_max)).append((ts, st.pnl))
+                        self._strat_leg_hist.setdefault(
+                            st.id, deque(maxlen=self._hist_max)).append(
+                                (ts, [round(l.leg_pnl(), 2) for l in st.legs]))
+
+    def _candles(self, token: int) -> List[dict]:
+        """Bucket the tick history into OHLC candles for a candlestick chart."""
+        iv = self._candle_interval
+        buckets: Dict[int, List[float]] = {}
+        order: List[int] = []
+        for ts, px in self._price_hist.get(token, []):
+            b = int(ts // iv) * iv
+            c = buckets.get(b)
+            if c is None:
+                buckets[b] = [px, px, px, px]   # open, high, low, close
+                order.append(b)
+            else:
+                c[1] = max(c[1], px)
+                c[2] = min(c[2], px)
+                c[3] = px
+        return [{"time": b, "open": buckets[b][0], "high": buckets[b][1],
+                 "low": buckets[b][2], "close": buckets[b][3]} for b in order]
+
+    def chart_data(self, setup_id: str) -> Optional[dict]:
+        with self._lock:
+            s = self._setups.get(setup_id)
+            if s is None or s.instrument_token is None:
+                return None
+            series = list(self._price_hist.get(s.instrument_token, []))
+            marks = list(self._marks.get(setup_id, []))
+            return {
+                "id": s.id,
+                "name": s.name,
+                "symbol": f"{s.exchange}:{s.tradingsymbol}",
+                "direction": s.direction,
+                "status": s.status,
+                "entry_price": s.entry_price,
+                "avg_entry_price": s.avg_entry_price,
+                "stoploss": s.stoploss,
+                "target": s.target,
+                "series": series,
+                "candles": self._candles(s.instrument_token),
+                "interval": self._candle_interval,
+                "marks": marks,
+            }
+
+    def equity_curve(self) -> dict:
+        with self._lock:
+            return {"series": list(self._equity)}
+
+    def strategy_chart_data(self, strat_id: str) -> Optional[dict]:
+        with self._lock:
+            st = self._strategies.get(strat_id)
+            if st is None:
+                return None
+            legs = [{
+                "role": l.role or l.tradingsymbol,
+                "symbol": f"{l.exchange}:{l.tradingsymbol}",
+                "action": l.action,
+                "qty": l.quantity,
+                "entry_price": round(l.entry_price, 2),
+                "last_price": round(l.last_price, 2),
+                "pnl": round(l.leg_pnl(), 2),
+            } for l in st.legs]
+            leg_hist = list(self._strat_leg_hist.get(strat_id, []))
+            leg_series = []
+            for i, l in enumerate(st.legs):
+                pts = [[ts, vals[i]] for ts, vals in leg_hist if i < len(vals)]
+                leg_series.append({
+                    "role": l.role or l.tradingsymbol,
+                    "symbol": f"{l.exchange}:{l.tradingsymbol}",
+                    "action": l.action,
+                    "points": pts,
+                })
+            return {
+                "id": st.id,
+                "name": st.name,
+                "kind": st.kind,
+                "underlying": st.underlying,
+                "status": st.status,
+                "pnl": st.pnl,
+                "entry_cost": st.entry_cost,
+                "exit_reason": st.exit_reason,
+                "target_profit": st.target_profit,
+                "max_loss": st.max_loss,
+                "entry_time": st.entry_time,
+                "square_off_time": st.square_off_time,
+                "charges": self._basket_charges(st),
+                "legs": legs,
+                "leg_series": leg_series,
+                "series": list(self._strat_pnl_hist.get(strat_id, [])),
+                "marks": list(self._marks.get(strat_id, [])),
+            }
+
+    def market_snapshot(self) -> dict:
+        """Open/closed status (IST) for the exchanges currently in use."""
+        with self._lock:
+            exps = {s.exchange for s in self._setups.values()}
+            for st in self._strategies.values():
+                exps.update(l.exchange for l in st.legs)
+        if not exps:
+            exps = {"NSE", "NFO", "MCX", "CDS"}
+        return {e: hours.status(e) for e in sorted(exps)}
+
+    def _basket_charges(self, st: Strategy) -> dict:
+        """Round-trip charges for a strategy basket (uses exit price if closed,
+        else the live/last price as the estimated exit)."""
+        legs = []
+        for l in st.legs:
+            exit_px = l.exit_price if l.exit_price > 0 else l.last_price
+            legs.append({
+                "action": l.action,
+                "entry_value": (l.entry_price or 0) * l.quantity,
+                "exit_value": (exit_px or 0) * l.quantity,
+            })
+        exch = st.legs[0].exchange if st.legs else "NFO"
+        return charges_mod.strategy_roundtrip(legs, exchange=exch)
+
+    @staticmethod
+    def _setup_charges(s: Setup) -> dict:
+        """Round-trip charges for a single-leg setup."""
+        sym = (getattr(s, "tradingsymbol", "") or "").upper()
+        if s.exchange in ("CDS", "BCD"):
+            seg = "currency_option" if sym.endswith(("CE", "PE")) else "currency_future"
+        elif s.product == "CNC":
+            seg = "equity_delivery"
+        elif s.exchange in ("NFO", "BFO"):
+            seg = "option"
+        else:
+            seg = "equity_intraday"
+        entry_side = "BUY" if s.direction == Direction.LONG.value else "SELL"
+        exit_side = "SELL" if entry_side == "BUY" else "BUY"
+        exit_px = s.exit_price if s.exit_price > 0 else s.last_price
+        fills = [
+            {"side": entry_side, "value": (s.avg_entry_price or 0) * s.quantity},
+            {"side": exit_side, "value": (exit_px or 0) * s.quantity},
+        ]
+        return charges_mod.estimate(fills, segment=seg, exchange=s.exchange)
+
+    def strategy_leg_candles(self, strat_id: str) -> Optional[dict]:
+        """Candlestick (OHLC) data for each leg of a strategy, for per-option charts."""
+        with self._lock:
+            st = self._strategies.get(strat_id)
+            if st is None:
+                return None
+            legs = []
+            for l in st.legs:
+                tok = l.instrument_token
+                legs.append({
+                    "role": l.role or l.tradingsymbol,
+                    "symbol": f"{l.exchange}:{l.tradingsymbol}",
+                    "tradingsymbol": l.tradingsymbol,
+                    "action": l.action,
+                    "entry_price": round(l.entry_price, 2),
+                    "last_price": round(l.last_price, 2),
+                    "candles": self._candles(tok) if tok is not None else [],
+                })
+            return {
+                "id": st.id, "name": st.name, "status": st.status,
+                "interval": self._candle_interval, "legs": legs,
+            }
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            setups = [s.to_dict() for s in self._setups.values()]
+            strategies = [st.to_dict() for st in self._strategies.values()]
+        open_pnl = sum(s["pnl"] for s in setups if s["status"] == Status.ENTERED.value)
+        open_pnl += sum(st["pnl"] for st in strategies
+                        if st["status"] == StrategyStatus.ENTERED.value)
+        return {
+            "mode": self.mode,
+            "running": self.running,
+            "killed": self.killed,
+            "enforce_market_hours": self.enforce_market_hours,
+            "live_instruments": self.live_instruments,
+            "live_prices": self.live_prices,
+            "market": self.market_snapshot(),
+            "realised_pnl": self.realised_pnl,
+            "open_pnl": round(open_pnl, 2),
+            "total_pnl": round(self.realised_pnl + open_pnl, 2),
+            "open_positions": self._open_count(),
+            "max_open_positions": self.max_open_positions,
+            "daily_max_loss": self.daily_max_loss,
+            "setups": setups,
+            "strategies": strategies,
+            "events": self.events[:60],
+        }
