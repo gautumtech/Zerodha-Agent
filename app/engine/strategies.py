@@ -113,7 +113,8 @@ class Strategy:
 
     # time schedule (IST, "HH:MM"; "" = disabled)
     entry_time: str = ""                    # enter only at/after this time of day
-    square_off_time: str = ""               # force-close at/after this time of day
+    square_off_time: str = ""
+    entered_on: str = ""          # IST date the basket was entered (carry-over square-off)               # force-close at/after this time of day
 
     # identity / runtime
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])

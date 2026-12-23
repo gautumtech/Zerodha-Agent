@@ -113,6 +113,11 @@ class TradingEngine:
         self._sampler_stop = threading.Event()
         threading.Thread(target=self._equity_loop, daemon=True).start()
 
+        # Time rules run on a 1-second timer, not only when a price ticks: a
+        # flat or thinly traded contract can go minutes without a tick.
+        self._last_tick: Dict[int, float] = {}       # token -> time of its last price tick
+        threading.Thread(target=self._schedule_loop, daemon=True).start()
+
         # Watchlist: stocks whose live price is tracked even without a trade.
         self._watch: Dict[tuple, int] = {}          # (exchange, symbol) -> instrument token
         self._watch_tokens: set = set()
@@ -695,6 +700,7 @@ class TradingEngine:
                 leg.entry_price = round(avg or leg.last_price, 4)
                 leg.entry_order_id = oid
             st.status = StrategyStatus.ENTERED.value
+            st.entered_on = self._ist_date()
             st.message = ""
             st.compute_entry_cost()
             st.recompute_pnl()
@@ -881,7 +887,75 @@ class TradingEngine:
                     return True
             except ValueError:
                 pass
+        elif st.square_off_time and self._carried_over(st):
+            return True              # entered on an earlier day: its square-off time has passed
         return bool(st.square_off_time) and self._ist_hhmm_ge(st.square_off_time)
+
+    def _carried_over(self, obj) -> bool:
+        """True if a position was opened on an earlier IST day than today."""
+        d = getattr(obj, "entered_on", "") or ""
+        return bool(d) and d < self._ist_date()
+
+    def _setup_square_off_due(self, s: Setup) -> bool:
+        if not s.square_off_time:
+            return False
+        return self._carried_over(s) or self._ist_hhmm_ge(s.square_off_time)
+
+    # ------------------------------------------------------------------ #
+    #  time rules (1-second timer)
+    # ------------------------------------------------------------------ #
+    def _schedule_loop(self) -> None:
+        while not self._sampler_stop.wait(1.0):
+            try:
+                self._apply_time_rules()
+            except Exception:  # noqa: BLE001
+                log.exception("time-rule check failed")
+
+    def _market_open_for(self, exchange: str) -> bool:
+        return (not self.enforce_market_hours) or hours.is_open(exchange)
+
+    def _fresh(self, token, max_age: float = 1800.0) -> bool:
+        """A price received from the feed in the last 30 minutes (never a
+        price left over from yesterday)."""
+        ts = self._last_tick.get(token)
+        return ts is not None and time.time() - ts <= max_age
+
+    def _apply_time_rules(self) -> None:
+        """Square-offs and timed / at-market entries whose time has come,
+        using the last price, even if no new tick has arrived."""
+        with self._lock:
+            if not self.running or self.killed:
+                return
+            for s in list(self._setups.values()):
+                if s.id in self._busy or not s.enabled or not self._market_open_for(s.exchange):
+                    continue
+                if s.status == Status.ENTERED.value and self._setup_square_off_due(s):
+                    self._exit_position(s, s.last_price or s.avg_entry_price, "SQUAREOFF")
+                elif s.status == Status.PENDING.value:
+                    if s.square_off_time and self._ist_hhmm_ge(s.square_off_time):
+                        self._expire_setup(s)
+                    elif (s.entry_condition == EntryCondition.ANY.value and s.last_price > 0
+                          and self._fresh(s.instrument_token)):
+                        self._maybe_enter(s, s.last_price)       # checks entry_time itself
+            for st in list(self._strategies.values()):
+                if st.id in self._busy or not st.enabled or not st.legs:
+                    continue
+                if not self._market_open_for(st.legs[0].exchange):
+                    continue
+                if st.status == StrategyStatus.ENTERED.value and self._square_off_due(st):
+                    self._exit_strategy(st, "SQUAREOFF")
+                elif (st.status == StrategyStatus.PENDING.value
+                      and ((not st.entry_time) or self._ist_hhmm_ge(st.entry_time))
+                      and all(l.last_price > 0 and self._fresh(l.instrument_token) for l in st.legs)):
+                    self._enter_strategy(st)
+
+    def _expire_setup(self, s: Setup) -> None:
+        s.status = Status.CANCELLED.value
+        s.exit_reason = "EXPIRED"
+        s.message = f"Didn't enter before the {s.square_off_time} square-off time."
+        s.touch()
+        self._log_event("INFO", f"'{s.name}' expired: no entry before {s.square_off_time}.", s)
+        self._persist()
 
     def _exchange_for_token(self, token: int, ids, strat_pairs) -> str:
         for sid in ids or []:
@@ -895,6 +969,7 @@ class TradingEngine:
         return "NSE"
 
     def on_tick(self, token: int, ltp: float) -> None:
+        self._last_tick[token] = time.time()
         if token in self._watch_tokens:
             self._prices[token] = ltp                # watchlist: always show the latest price
         ids = self._by_token.get(token)
@@ -923,12 +998,7 @@ class TradingEngine:
                     continue
                 if s.status == Status.PENDING.value:
                     if s.square_off_time and self._ist_hhmm_ge(s.square_off_time):
-                        s.status = Status.CANCELLED.value
-                        s.exit_reason = "EXPIRED"
-                        s.message = f"Didn't enter before the {s.square_off_time} square-off time."
-                        s.touch()
-                        self._log_event("INFO", f"'{s.name}' expired: no entry before {s.square_off_time}.", s)
-                        self._persist()
+                        self._expire_setup(s)
                         continue
                     self._maybe_enter(s, ltp)
                 elif s.status == Status.ENTERED.value:
@@ -1014,6 +1084,7 @@ class TradingEngine:
                                         f"managing {q}.", s)
                 s.quantity = q
             s.status = Status.ENTERED.value
+            s.entered_on = self._ist_date()
             s.entry_order_id = oid
             s.avg_entry_price = round(avg or ltp, 4)
             s.message = ""
@@ -1058,7 +1129,7 @@ class TradingEngine:
     def _manage_open(self, s: Setup, ltp: float) -> None:
         # Time and rupee rules apply in every mode (the exit cancels any resting
         # exchange orders first, so nothing double-fires).
-        if s.square_off_time and self._ist_hhmm_ge(s.square_off_time):
+        if self._setup_square_off_due(s):
             self._exit_position(s, ltp, "SQUAREOFF")
             return
         if s.target_profit > 0 and s.pnl >= s.target_profit:

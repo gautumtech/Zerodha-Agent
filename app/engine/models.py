@@ -72,6 +72,7 @@ class Setup:
     target_profit: float = 0.0            # Rs: close when P&L reaches +this
     max_loss: float = 0.0                 # Rs: close when P&L reaches -this
     source: str = ""                      # "watchlist" when created from the watchlist
+    entered_on: str = ""                  # IST date the position was opened (carry-over square-off)
     enabled: bool = True
 
     # ---- identity / runtime state ----

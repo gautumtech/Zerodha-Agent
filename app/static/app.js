@@ -516,9 +516,9 @@ const _MCODE = { "1": "JAN", "2": "FEB", "3": "MAR", "4": "APR", "5": "MAY", "6"
   "7": "JUL", "8": "AUG", "9": "SEP", "O": "OCT", "N": "NOV", "D": "DEC" };
 function parseOptionSymbol(sym) {
   const s = String(sym || "").toUpperCase();
-  let m = s.match(/^([A-Z]+)(\d{2})([A-Z]{3})(\d+)(CE|PE)$/);           // monthly: YY MMM
+  let m = s.match(/^([A-Z]+)(\d{2})([A-Z]{3})(\d+(?:\.\d+)?)(CE|PE)$/);           // monthly: YY MMM
   if (m) return { name: m[1], expiry: `${m[3]} '${m[2]}`, strike: m[4], type: m[5] };
-  m = s.match(/^([A-Z]+)(\d{2})([1-9OND])(\d{2})(\d+)(CE|PE)$/);        // weekly: YY M DD
+  m = s.match(/^([A-Z]+)(\d{2})([1-9OND])(\d{2})(\d+(?:\.\d+)?)(CE|PE)$/);        // weekly: YY M DD
   if (m) return { name: m[1], expiry: `${m[4]} ${_MCODE[m[3]]} '${m[2]}`, strike: m[5], type: m[6] };
   return { name: s, expiry: "", strike: "", type: "" };
 }

@@ -388,6 +388,7 @@ td .muted { font-size: 12px; }
 .leg-mini { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12.5px; }
 .leg-mini th { font-size: 11.5px; color: var(--faint); font-weight: 500; padding: 2px 8px 5px; border: none; overflow: hidden; text-overflow: ellipsis; }
 .leg-mini td { padding: 3px 8px; border: none; overflow: hidden; text-overflow: ellipsis; background: none !important; }
+.leg-mini td.sym { white-space: normal; overflow-wrap: anywhere; }
 .leg-mini th:first-child, .leg-mini td:first-child { padding-left: 0; }
 .leg-mini th:last-child, .leg-mini td:last-child { padding-right: 0; }
 .leg-mini th.num, .leg-mini td.num { text-align: right; }
