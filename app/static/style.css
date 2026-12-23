@@ -322,6 +322,23 @@ select:hover, input:hover { border-color: #46505f; }
 }
 .edit-dialog::backdrop { background: rgba(10, 12, 16, .65); }
 .edit-note { margin: -6px 0 0; font-size: 13px; }
+
+/* confirm / notice popup */
+.ask-dialog {
+  width: min(460px, 92vw); padding: 22px 24px 18px; border: 1px solid var(--rule); border-radius: 14px;
+  background: var(--panel); color: var(--ink); box-shadow: 0 24px 60px rgba(0, 0, 0, .45);
+}
+.ask-dialog::backdrop { background: rgba(10, 12, 16, .65); }
+.ask-dialog h2 { margin: 0 0 10px; font: 600 18px var(--display); }
+.ask-body { font-size: 14px; color: var(--dim); line-height: 1.5; }
+.ask-body p { margin: 0 0 10px; }
+.ask-legs { width: 100%; border-collapse: collapse; margin: 4px 0 12px; font-size: 13px; color: var(--ink); }
+.ask-legs td { padding: 5px 0; border-top: 1px solid var(--rule); }
+.ask-legs td.num { text-align: right; }
+.ask-note { font-size: 12.5px; }
+.ask-note.live { color: var(--loss); font-weight: 500; }
+.ask-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.btn.danger { color: #fff; background: var(--loss); border-color: var(--loss); }
 .running .r-name .btn { margin-left: 6px; vertical-align: 1px; }
 
 /* capital (margin) needed box in the forms */

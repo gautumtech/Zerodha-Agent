@@ -537,6 +537,18 @@
   </form>
 </dialog>
 
+<!-- in-app confirm / notice popup (replaces the browser's confirm and alert) -->
+<dialog id="askDialog" class="ask-dialog" aria-labelledby="askTitle" aria-describedby="askBody">
+  <form method="dialog">
+    <h2 id="askTitle"></h2>
+    <div id="askBody" class="ask-body"></div>
+    <div class="ask-actions">
+      <button type="submit" value="cancel" class="btn quiet" id="askCancel">Cancel</button>
+      <button type="submit" value="ok" class="btn primary" id="askOk">OK</button>
+    </div>
+  </form>
+</dialog>
+
 <script src="/static/app.js"></script>
 </body>
 </html>

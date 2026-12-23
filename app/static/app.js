@@ -240,17 +240,60 @@ $("#stratExchange").addEventListener("change", loadUnderlyings);
 $("#stratUnderlying").addEventListener("change", loadChain);
 loadUnderlyings();
 
+// ---- in-app popup: ask({title, html, ok, danger}) -> Promise<boolean>; notice(title, text) ----
+function ask({ title, html = "", ok = "OK", cancel = "Cancel", danger = false, alertOnly = false }) {
+  const d = $("#askDialog");
+  $("#askTitle").textContent = title;
+  $("#askBody").innerHTML = html;
+  $("#askOk").textContent = ok;
+  $("#askOk").className = "btn " + (danger ? "danger" : "primary");
+  $("#askCancel").hidden = alertOnly;
+  return new Promise((resolve) => {
+    d.returnValue = "cancel";
+    d.addEventListener("close", () => resolve(d.returnValue === "ok"), { once: true });
+    d.showModal();
+    (danger || alertOnly ? $("#askOk") : $("#askCancel")).focus();
+  });
+}
+const notice = (title, text) => ask({ title, html: `<p>${esc(text)}</p>`, alertOnly: true });
+function modeNote(liveText, paperText) {
+  return lastState && lastState.mode === "live"
+    ? `<p class="ask-note live">${liveText}</p>` : `<p class="ask-note">${paperText}</p>`;
+}
+
+function squareOffHTML(st) {
+  const px = (v) => Number(v || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+  const markPx = (l) => Number(l.last_price || 0);
+  const legPnl = (l) => {
+    const e = Number(l.entry_price || 0), p = markPx(l), q = Number(l.quantity || 0) * Number(l.multiplier || 1);
+    return !e || !p ? null : l.action === "SELL" ? (e - p) * q : (p - e) * q;
+  };
+  const rows = (st.legs || []).filter((l) => l.entry_price && !l.exit_price).map((l) => {
+    const c = parseOptionSymbol(l.tradingsymbol), pn = legPnl(l);
+    const what = c.strike ? `${c.name} ${c.expiry} ${Number(c.strike).toLocaleString("en-IN")} ${c.type}` : l.tradingsymbol;
+    const qty = Number(l.multiplier) > 1 ? `${l.quantity} lot${l.quantity > 1 ? "s" : ""}` : l.quantity;
+    return `<tr><td>${l.action === "SELL" ? "Buy back" : "Sell"} ${qty} ${esc(what)}</td>
+      <td class="num">${markPx(l) ? px(markPx(l)) : "…"}</td>
+      <td class="num ${pnlClass(pn)}">${pn == null ? "—" : money(pn)}</td></tr>`;
+  }).join("");
+  return `<p>Every open leg is closed at the market price.</p>
+    ${rows ? `<table class="ask-legs">${rows}</table>` : ""}
+    <p>Profit / loss now: <b class="${pnlClass(st.pnl)}">${money(st.pnl)}</b></p>
+    ${modeNote("Live mode: this places real orders on Zerodha.", "Paper mode: no real orders are placed.")}`;
+}
+
 $("#stratBody").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-act]");
   if (!btn) return;
-  const id = btn.dataset.id, act = btn.dataset.act;
+  const id = btn.dataset.id, act = btn.dataset.act, st = findStrategy(id);
+  const nm = esc(st ? st.name : "this strategy");
   if (act === "edit") { editStrategy(id); return; }
   if (act === "delete") {
-    if (!confirm("Delete this strategy?")) return;
+    if (!await ask({ title: `Delete ${st ? st.name : "this strategy"}?`, html: `<p>${nm} is removed. It hasn't traded, so nothing is bought or sold.</p>`, ok: "Delete", danger: true })) return;
     const { ok, body } = await api(`/api/strategies/${id}`, { method: "DELETE" });
-    if (!ok && body.message) alert(body.message);
+    if (!ok && body.message) notice("Couldn't delete", body.message);
   } else if (act === "close") {
-    if (!confirm("Square off ALL legs of this strategy now at market?")) return;
+    if (!await ask({ title: `Square off ${st ? st.name : "this strategy"}?`, html: st ? squareOffHTML(st) : "", ok: "Square off now", danger: true })) return;
     await api(`/api/strategies/${id}/close`, { method: "POST" });
   }
   refresh();
@@ -262,7 +305,9 @@ $("#btnStart").onclick = control("start");
 $("#btnPause").onclick = control("pause");
 $("#btnReset").onclick = control("reset-kill");
 $("#btnKill").onclick = async () => {
-  if (!confirm("KILL SWITCH: cancel all pending and close ALL open positions immediately?")) return;
+  if (!await ask({ title: "Stop everything?", ok: "Stop and close all", danger: true,
+    html: `<p>The agent stops, waiting trades are cancelled, and every open position is closed at the market price.</p>`
+      + modeNote("Live mode: this places real orders on Zerodha.", "Paper mode: no real orders are placed.") })) return;
   await api("/api/control/kill", { method: "POST" });
   refresh();
 };
@@ -274,10 +319,15 @@ $("#setupsBody").addEventListener("click", async (e) => {
   const id = btn.dataset.id;
   const act = btn.dataset.act;
   if (act === "delete") {
-    if (!confirm("Delete this setup?")) return;
+    const s = ((lastState && lastState.setups) || []).find((x) => x.id === id);
+    if (!await ask({ title: `Delete ${s ? s.name || s.tradingsymbol : "this trade"}?`, html: "<p>The trade is removed from the list.</p>", ok: "Delete", danger: true })) return;
     await api(`/api/setups/${id}`, { method: "DELETE" });
   } else if (act === "close") {
-    if (!confirm("Close this position now at market?")) return;
+    const s = ((lastState && lastState.setups) || []).find((x) => x.id === id);
+    const pl = s && s.pnl != null ? `<p>Profit / loss now: <b class="${pnlClass(s.pnl)}">${money(s.pnl)}</b></p>` : "";
+    if (!await ask({ title: `Close ${s ? s.name || s.tradingsymbol : "this position"}?`, ok: "Close now", danger: true,
+      html: `<p>${s ? `${s.direction === "SHORT" ? "Buy back" : "Sell"} ${s.quantity} ${esc(s.tradingsymbol)}` : "The position is closed"} at the market price.</p>${pl}`
+        + modeNote("Live mode: this places a real order on Zerodha.", "Paper mode: no real order is placed.") })) return;
     await api(`/api/setups/${id}/close`, { method: "POST" });
   } else if (act === "toggle") {
     await api(`/api/setups/${id}`, { method: "PUT", body: JSON.stringify({ enabled: btn.dataset.enabled === "false" }) });
@@ -1099,7 +1149,7 @@ $("#watchBody").addEventListener("click", async (e) => {
   if (!btn) return;
   const ex = btn.dataset.ex, sym = btn.dataset.sym;
   if (btn.dataset.watch === "remove") {
-    if (!confirm(`Remove ${sym} from your watchlist? Its trades are not affected.`)) return;
+    if (!await ask({ title: `Remove ${sym}?`, html: "<p>It leaves your watchlist. Its trades are not affected.</p>", ok: "Remove" })) return;
     await api(`/api/watchlist/${encodeURIComponent(ex)}/${encodeURIComponent(sym)}`, { method: "DELETE" });
     loadWatchlist();
     return;
@@ -1270,7 +1320,7 @@ function findStrategy(id) { return ((lastState && lastState.strategies) || []).f
 async function editStrategy(id) {
   const st = findStrategy(id);
   if (!st) return;
-  if (st.status !== "PENDING" || st.busy) { alert("This strategy has already started trading, so it can't be edited."); return; }
+  if (st.status !== "PENDING" || st.busy) { notice("Can't edit", "This strategy has already started trading, so it can't be edited."); return; }
   if (st.kind === "stock_basket") {
     if (currentView() !== "watchlist") location.hash = "#watchlist";
     await loadWatchlist();
