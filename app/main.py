@@ -218,10 +218,41 @@ def _bootstrap() -> TradingEngine:
     return engine
 
 
+def _kite_login_ok():
+    """True if the saved Kite login works, False if Zerodha rejects it,
+    None if unknown (no keys, or a network hiccup)."""
+    if not (SETTINGS.api_key and SETTINGS.api_secret):
+        return None
+    if KITE_AUTH is None:
+        return False
+    try:
+        KITE_AUTH.profile()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        from kiteconnect.exceptions import TokenException
+        return False if isinstance(exc, TokenException) else None
+
+
+def _login_watch_loop() -> None:
+    """Zerodha cancels every login at ~06:00 IST, but an already-open price
+    stream can keep running, so the page looks live while orders, margins and
+    quotes fail. Check the login every minute and tell the engine."""
+    import time as _time
+    while True:
+        try:
+            ok = _kite_login_ok()
+            if ok is not None and ENGINE is not None:
+                ENGINE.set_kite_login_expired(not ok)
+        except Exception:  # noqa: BLE001
+            log.exception("Kite login check failed")
+        _time.sleep(60)
+
+
 @app.on_event("startup")
 def _startup() -> None:
     global ENGINE
     ENGINE = _bootstrap()
+    threading.Thread(target=_login_watch_loop, daemon=True, name="kite-login-watch").start()
 
 
 _RELOAD_LOCK = threading.Lock()

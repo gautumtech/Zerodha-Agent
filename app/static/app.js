@@ -248,6 +248,7 @@ function ask({ title, html = "", ok = "OK", cancel = "Cancel", danger = false, a
   $("#askOk").textContent = ok;
   $("#askOk").className = "btn " + (danger ? "danger" : "primary");
   $("#askCancel").hidden = alertOnly;
+  $("#askCancel").textContent = cancel;
   return new Promise((resolve) => {
     d.returnValue = "cancel";
     d.addEventListener("close", () => resolve(d.returnValue === "ok"), { once: true });
@@ -375,10 +376,28 @@ function renderMarket(state) {
   }
 }
 
+// ---- Kite login expired: ask once each time it expires (the banner stays) ----
+let loginPrompted = false;
+async function promptKiteLogin(state) {
+  if (!state.kite_login_expired) { loginPrompted = false; return; }
+  if (loginPrompted || document.querySelector("dialog[open]")) return;
+  loginPrompted = true;
+  const live = state.mode === "live";
+  const go = await ask({
+    title: "Log in to Kite again",
+    ok: "Log in to Kite", cancel: "Later",
+    html: `<p>Your Kite login has expired. Zerodha ends every login at about 6:00 IST each morning.</p>
+      <p>Until you log in, prices, margins and the account page can't load${live ? ", orders will fail" : ""}, and the agent won't start any new trade. Open trades keep their exit rules.</p>`,
+  });
+  if (go) location.href = "/kite/login";
+}
+
 // ---- render ----
 let lastState = null;
 function render(state) {
   lastState = state;
+  $("#loginBanner").hidden = !state.kite_login_expired;
+  promptKiteLogin(state);
   $("#modeBadge").textContent = state.mode === "live" ? "Live: real orders" : "Paper: no real orders";
   $("#modeBadge").className = "mode " + state.mode;
 
@@ -1739,3 +1758,45 @@ refresh();
 refreshCharts();
 setInterval(refresh, 1000);
 setInterval(refreshCharts, 2000);
+
+// ---- times are India time: show it beside every time box, and check before saving ----
+// The agent reads every time as IST. A browser in another time zone (e.g. UAE,
+// 1.5 h behind) makes "11:10" easy to misread, so show both clocks and ask
+// before saving an entry or square-off time that has already passed today.
+function istHintText() {
+  const ist = minToHHMM(istNow());
+  const local = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  return local === ist ? `India time now ${ist}` : `India time now ${ist} (your clock ${local})`;
+}
+function refreshIstHints() {
+  document.querySelectorAll("input[name=entry_time], input[name=square_off_time]").forEach((inp) => {
+    const label = inp.closest("label");
+    if (!label) return;
+    let hint = label.querySelector(".ist-hint");
+    if (!hint) { hint = document.createElement("small"); hint.className = "ist-hint"; label.appendChild(hint); }
+    hint.textContent = istHintText();
+  });
+}
+refreshIstHints();
+setInterval(refreshIstHints, 15000);
+
+document.addEventListener("submit", async (e) => {
+  const f = e.target;
+  if (!(f instanceof HTMLFormElement) || f.dataset.timeOk === "1") { if (f.dataset) delete f.dataset.timeOk; return; }
+  const now = istNow(), past = [];
+  const et = f.querySelector("input[name=entry_time]"), sq = f.querySelector("input[name=square_off_time]");
+  const dateBox = f.querySelector("input[name=square_off_date]");
+  if (et && et.value && hhmmToMin(et.value) <= now) past.push(["entry", et.value]);
+  if (sq && sq.value && hhmmToMin(sq.value) <= now && !(dateBox && dateBox.value)) past.push(["square-off", sq.value]);
+  if (!past.length) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  const submitter = e.submitter;
+  const ist = minToHHMM(now);
+  const lines = past.map(([what, t]) => what === "entry"
+    ? `<p>The entry time <b>${esc(t)} IST</b> has already passed (India time now is <b>${ist}</b>), so this trade <b>enters straight away</b> once the agent is running.</p>`
+    : `<p>The square-off time <b>${esc(t)} IST</b> has already passed (India time now is <b>${ist}</b>), so it would be <b>squared off or dropped straight away</b>.</p>`).join("");
+  const ok = await ask({ title: "That time has already passed in India", ok: "Save anyway", cancel: "Change the time",
+    html: lines + `<p class="ask-note">All times are India time (IST). ${esc(istHintText())}.</p>` });
+  if (ok) { f.dataset.timeOk = "1"; f.requestSubmit(submitter && submitter.form === f ? submitter : undefined); }
+  else (past[0][0] === "entry" ? et : sq).focus();
+}, true);

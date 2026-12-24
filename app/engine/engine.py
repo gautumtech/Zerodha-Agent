@@ -81,6 +81,9 @@ class TradingEngine:
         self.enforce_market_hours = True   # only act during real session hours (IST)
         self.live_instruments = False      # using the real contract master?
         self.live_prices = False           # using real quotes/ticks? (else simulated)
+        # Zerodha cancels every login at ~06:00 IST. While the saved login is
+        # dead no new trade is entered (exits still run).
+        self.kite_login_expired = False
         self.realised_pnl = 0.0
         self.events: List[dict] = []  # recent activity log for the dashboard
         self.trades: List[dict] = storage.load_trades()  # closed-trade ledger (newest first)
@@ -640,7 +643,7 @@ class TradingEngine:
 
     def _enter_strategy(self, st: Strategy) -> None:
         """Queue the basket entry (runs on the order worker)."""
-        if st.id in self._busy:
+        if st.id in self._busy or self._entries_blocked():
             return
         st.message = PLACING_ENTRY + "…"
         st.touch()
@@ -1035,7 +1038,18 @@ class TradingEngine:
             else:
                 s.pnl = round((s.avg_entry_price - ltp) * s.units, 2)
 
+    def set_kite_login_expired(self, expired: bool) -> None:
+        if expired and not self.kite_login_expired:
+            self._log_event("WARN", "Kite login expired (Zerodha resets it every morning). "
+                                    "No new trades until you log in to Kite again.")
+        self.kite_login_expired = expired
+
+    def _entries_blocked(self) -> bool:
+        return self.kite_login_expired
+
     def _maybe_enter(self, s: Setup, ltp: float) -> None:
+        if self._entries_blocked():
+            return
         if s.entry_time and not self._ist_hhmm_ge(s.entry_time):
             return                                   # not time yet
         cond = s.entry_condition
@@ -1521,6 +1535,7 @@ class TradingEngine:
             "enforce_market_hours": self.enforce_market_hours,
             "live_instruments": self.live_instruments,
             "live_prices": self.live_prices,
+            "kite_login_expired": self.kite_login_expired,
             "market": self.market_snapshot(),
             "realised_pnl": self.realised_pnl,
             "open_pnl": round(open_pnl, 2),

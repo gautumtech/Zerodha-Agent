@@ -133,6 +133,12 @@ a { color: inherit; }
   background: var(--brass-soft); border-bottom: 1px solid var(--rule);
 }
 .market-banner span { color: var(--dim); margin-left: 8px; }
+.login-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 10px 28px; font-size: 13.5px; color: #fff; background: var(--loss);
+}
+.login-banner[hidden] { display: none; }
+.login-banner .btn { flex: none; color: var(--loss); background: #fff; border-color: #fff; font-weight: 600; }
 .kill-hint:empty { display: none; }
 .kill-hint {
   padding: 10px 28px; font-size: 13.5px; font-weight: 500; color: #fff; background: var(--loss);
@@ -525,3 +531,4 @@ td .muted { font-size: 12px; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+.ist-hint { display: block; margin-top: 4px; font-size: 11.5px; font-weight: 400; color: var(--faint); }
