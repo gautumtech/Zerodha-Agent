@@ -1800,3 +1800,23 @@ document.addEventListener("submit", async (e) => {
   if (ok) { f.dataset.timeOk = "1"; f.requestSubmit(submitter && submitter.form === f ? submitter : undefined); }
   else (past[0][0] === "entry" ? et : sq).focus();
 }, true);
+
+// Open the time picker at India time: an empty time box gets the next IST
+// minute when clicked. If it's left unchanged, it is emptied again, so no
+// time is set by accident.
+const TIME_BOXES = "input[name=entry_time], input[name=square_off_time]";
+document.addEventListener("focusin", (e) => {
+  const inp = e.target;
+  if (!inp.matches || !inp.matches(TIME_BOXES) || inp.value) return;
+  inp.value = minToHHMM((Math.floor(istNow()) + 1) % 1440);
+  inp.dataset.autofill = inp.value;
+});
+document.addEventListener("input", (e) => {
+  if (e.target.matches && e.target.matches(TIME_BOXES)) delete e.target.dataset.autofill;
+});
+document.addEventListener("focusout", (e) => {
+  const inp = e.target;
+  if (!inp.matches || !inp.matches(TIME_BOXES) || !inp.dataset.autofill) return;
+  if (inp.value === inp.dataset.autofill) inp.value = "";
+  delete inp.dataset.autofill;
+});
