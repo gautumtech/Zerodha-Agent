@@ -20,6 +20,9 @@ from typing import Callable, Dict, Iterable
 log = logging.getLogger("ticker")
 
 TickCallback = Callable[[int, float], None]
+# Optional: receives every (token, price) that arrived together, so the engine
+# can update all legs of a basket before judging its P&L.
+BatchCallback = Callable[[list], None]
 
 
 class SimulatedTicker:
@@ -59,16 +62,15 @@ class SimulatedTicker:
         while self._running:
             with self._lock:
                 items = list(self._prices.items())
+            batch = []
             for token, price in items:
                 # random walk: +/- up to 0.4% per tick
                 drift = price * random.uniform(-0.004, 0.004)
                 new_price = round(max(0.05, price + drift), 2)
                 with self._lock:
                     self._prices[token] = new_price
-                try:
-                    self.on_tick(token, new_price)
-                except Exception:  # noqa: BLE001
-                    log.exception("on_tick handler raised")
+                batch.append((token, new_price))
+            _deliver(self, batch)
             time.sleep(self.interval)
 
 
@@ -140,11 +142,21 @@ class KiteLiveTicker:
         log.info("KiteLiveTicker connected, subscribed to %d tokens", len(toks))
 
     def _on_ticks(self, ws, ticks) -> None:
-        for tick in ticks:
-            token = tick.get("instrument_token")
-            ltp = tick.get("last_price")
-            if token is not None and ltp is not None:
-                try:
-                    self.on_tick(int(token), float(ltp))
-                except Exception:  # noqa: BLE001
-                    log.exception("on_tick handler raised")
+        batch = [(int(t["instrument_token"]), float(t["last_price"])) for t in ticks
+                 if t.get("instrument_token") is not None and t.get("last_price") is not None]
+        _deliver(self, batch)
+
+
+def _deliver(ticker, batch: list) -> None:
+    """Hand a batch to the engine in one go if it takes batches, else tick by tick."""
+    if not batch:
+        return
+    on_batch = getattr(ticker, "on_batch", None)
+    try:
+        if on_batch is not None:
+            on_batch(batch)
+            return
+        for token, ltp in batch:
+            ticker.on_tick(token, ltp)
+    except Exception:  # noqa: BLE001
+        log.exception("tick handler raised")

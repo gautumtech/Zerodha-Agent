@@ -84,6 +84,8 @@ class TradingEngine:
         # Zerodha cancels every login at ~06:00 IST. While the saved login is
         # dead no new trade is entered (exits still run).
         self.kite_login_expired = False
+        self._batch_depth = 0                 # >0 while a tick batch is being applied
+        self._dirty_strats: set = set()       # strategies to re-check at the batch end
         self.realised_pnl = 0.0
         self.events: List[dict] = []  # recent activity log for the dashboard
         self.trades: List[dict] = storage.load_trades()  # closed-trade ledger (newest first)
@@ -1013,23 +1015,58 @@ class TradingEngine:
                 if st is None or leg_idx >= len(st.legs):
                     continue
                 st.legs[leg_idx].last_price = ltp
-                if st.status == StrategyStatus.ENTERED.value:
-                    st.recompute_pnl()
-                if not self.running or self.killed or not st.enabled or st.id in self._busy:
+                if self._batch_depth > 0:
+                    # Mid-batch only some legs have their new price, so the
+                    # basket P&L is half old, half new. Decide once the whole
+                    # batch is in (see on_ticks).
+                    self._dirty_strats.add(st.id)
                     continue
-                if st.status == StrategyStatus.PENDING.value:
-                    # scheduled entry: wait until entry_time (IST) if one is set
-                    ready = (not st.entry_time) or self._ist_hhmm_ge(st.entry_time)
-                    if ready and all(l.last_price > 0 for l in st.legs):
-                        self._enter_strategy(st)
-                elif st.status == StrategyStatus.ENTERED.value:
-                    # time-based square-off (end of day) takes priority
-                    if self._square_off_due(st):
-                        self._exit_strategy(st, "SQUAREOFF")
-                    else:
-                        reason = st.should_exit()
-                        if reason:
-                            self._exit_strategy(st, reason)
+                self._manage_strategy(st)
+
+    def on_ticks(self, batch) -> None:
+        """A batch of (token, price) that arrived together. Every leg gets its
+        new price first; strategy rules are checked once, on the complete
+        picture. Checking after each leg let a calendar's offsetting legs show
+        a P&L that never really existed, and fire take-profit / stop-loss on it."""
+        with self._lock:
+            self._batch_depth += 1
+        try:
+            for token, ltp in batch:
+                try:
+                    self.on_tick(token, ltp)
+                except Exception:  # noqa: BLE001
+                    log.exception("on_tick failed for %s", token)
+        finally:
+            with self._lock:
+                self._batch_depth -= 1
+                dirty, self._dirty_strats = self._dirty_strats, set()
+                if self._batch_depth == 0:
+                    for sid in dirty:
+                        st = self._strategies.get(sid)
+                        if st is not None:
+                            self._manage_strategy(st)
+                else:
+                    self._dirty_strats |= dirty
+
+    def _manage_strategy(self, st: Strategy) -> None:
+        """Called with the lock held, after the leg prices are up to date."""
+        if st.status == StrategyStatus.ENTERED.value:
+            st.recompute_pnl()
+        if not self.running or self.killed or not st.enabled or st.id in self._busy:
+            return
+        if st.status == StrategyStatus.PENDING.value:
+            # scheduled entry: wait until entry_time (IST) if one is set
+            ready = (not st.entry_time) or self._ist_hhmm_ge(st.entry_time)
+            if ready and all(l.last_price > 0 for l in st.legs):
+                self._enter_strategy(st)
+        elif st.status == StrategyStatus.ENTERED.value:
+            # time-based square-off (end of day) takes priority
+            if self._square_off_due(st):
+                self._exit_strategy(st, "SQUAREOFF")
+            else:
+                reason = st.should_exit()
+                if reason:
+                    self._exit_strategy(st, reason)
 
     def _update_unrealised(self, s: Setup, ltp: float) -> None:
         if s.status == Status.ENTERED.value and s.avg_entry_price > 0:

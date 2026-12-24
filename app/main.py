@@ -194,11 +194,17 @@ def _bootstrap() -> TradingEngine:
         if eng is not None:
             eng.on_tick(token, ltp)
 
+    def on_batch(batch: list) -> None:
+        eng = engine_holder.get("engine")
+        if eng is not None:
+            eng.on_ticks(batch)
+
     if use_live_data:
         ticker = KiteLiveTicker(SETTINGS.api_key, SETTINGS.access_token, on_tick)
     else:
         ticker = SimulatedTicker(on_tick, interval=1.0)
         log.info("Using SimulatedTicker (offline random-walk prices).")
+    ticker.on_batch = on_batch           # whole batches: basket rules see every leg's new price
 
     engine = TradingEngine(
         broker=broker,
