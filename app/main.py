@@ -564,7 +564,19 @@ async def api_margin(request: Request) -> JSONResponse:
     except Exception:  # noqa: BLE001
         avail = None
     short = round(max(0.0, m["required"] - avail), 2) if avail is not None else None
-    return JSONResponse({"ok": True, **m, "available": avail, "shortfall": short})
+    # Full value of a stock trade, so a small intraday margin (Zerodha gives
+    # leverage on MIS) isn't mistaken for the price of the shares.
+    trade_value = None
+    if KITE_DATA is not None and all(o["exchange"] in ("NSE", "BSE") for o in orders):
+        try:
+            keys = [f'{o["exchange"]}:{o["tradingsymbol"]}' for o in orders]
+            q = KITE_DATA.ltp(keys)
+            trade_value = round(sum(o["quantity"] * float(q[k]["last_price"])
+                                    for o, k in zip(orders, keys)), 2)
+        except Exception:  # noqa: BLE001
+            trade_value = None
+    return JSONResponse({"ok": True, **m, "available": avail, "shortfall": short,
+                         "trade_value": trade_value, "product": product})
 
 
 # Index option underlyings -> their cash-index quote symbol on Kite.

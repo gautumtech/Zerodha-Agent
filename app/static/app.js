@@ -1025,11 +1025,17 @@ function capitalHTML(m) {
   let verdict = "";
   if (m.shortfall > 0) verdict = `<p class="cap-bad">Short by <b>${inr(m.shortfall)}</b>. Add funds in Zerodha or trade fewer lots; otherwise the agent won't enter in live mode.</p>`;
   else if (m.available != null) verdict = `<p class="cap-ok">You have enough funds for this trade.</p>`;
+  const lev = m.trade_value && m.trade_value > m.required + 0.5;
+  const levNote = lev
+    ? `<p class="muted cap-lev">The shares are worth ${inr(m.trade_value)}, but for intraday (MIS) Zerodha blocks only ${inr(m.required)} as margin`
+      + ` (about ${Math.max(1, Math.round(m.trade_value / m.required))}× leverage). The position is still the full ${inr(m.trade_value)}, so profit and loss move on that amount.`
+      + ` Choose Delivery (CNC) to pay the full value.</p>` : "";
   return `<dl class="cap-figures">
-      <div><dt>Capital needed</dt><dd><b>${inr(m.required)}</b>${hedge}</dd></div>
+      ${m.trade_value ? `<div><dt>Trade value</dt><dd>${inr(m.trade_value)}</dd></div>` : ""}
+      <div><dt>${lev ? "Margin needed" : "Capital needed"}</dt><dd><b>${inr(m.required)}</b>${hedge}</dd></div>
       <div><dt>Available to trade</dt><dd>${avail}</dd></div>
       ${m.charges ? `<div><dt>Zerodha charges to enter</dt><dd>${inr(m.charges)}</dd></div>` : ""}
-    </dl>${verdict}`;
+    </dl>${levNote}${verdict}`;
 }
 const marginTimers = {};
 function requestMargin(targetId, payload) {   // debounced: one request after the user stops changing things
