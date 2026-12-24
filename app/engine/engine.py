@@ -84,6 +84,7 @@ class TradingEngine:
         # Zerodha cancels every login at ~06:00 IST. While the saved login is
         # dead no new trade is entered (exits still run).
         self.kite_login_expired = False
+        self._paper_broker = None             # closes paper-opened trades when the agent is live
         self._batch_depth = 0                 # >0 while a tick batch is being applied
         self._dirty_strats: set = set()       # strategies to re-check at the batch end
         self.realised_pnl = 0.0
@@ -214,7 +215,7 @@ class TradingEngine:
         return not self._busy
 
     def _fill_order(self, *, exchange: str, tradingsymbol: str, txn: str, qty: int,
-                    product: str, ltp: float, tag: str) -> tuple:
+                    product: str, ltp: float, tag: str, broker=None) -> tuple:
         """Send an order and wait until the exchange says what happened.
 
         Returns (filled_qty, avg_price, message, order_id). A submitted order is
@@ -223,26 +224,27 @@ class TradingEngine:
         little through the LTP (rounded to the tick), so they fill at once but
         never at a freak price. Unfilled orders are cancelled after a timeout.
         """
-        live = bool(getattr(self.broker, "supports_native_exits", False))
+        broker = broker or self.broker
+        live = bool(getattr(broker, "supports_native_exits", False))
         if live and ltp > 0:
             tick = self.resolver.tick_size(exchange, tradingsymbol)
             raw = ltp * (1 + LIVE_LIMIT_BUFFER) if txn == "BUY" else ltp * (1 - LIVE_LIMIT_BUFFER)
             steps = (raw / tick)
             steps = int(steps) + (1 if txn == "BUY" and steps != int(steps) else 0)  # round away from fill
             price = round(max(tick, steps * tick), 4)
-            res = self.broker.place_order(exchange=exchange, tradingsymbol=tradingsymbol,
-                                          transaction_type=txn, quantity=qty, product=product,
-                                          order_type="LIMIT", price=price, last_price=ltp, tag=tag)
+            res = broker.place_order(exchange=exchange, tradingsymbol=tradingsymbol,
+                                     transaction_type=txn, quantity=qty, product=product,
+                                     order_type="LIMIT", price=price, last_price=ltp, tag=tag)
         else:
-            res = self.broker.place_order(exchange=exchange, tradingsymbol=tradingsymbol,
-                                          transaction_type=txn, quantity=qty, product=product,
-                                          order_type="MARKET", last_price=ltp, tag=tag)
+            res = broker.place_order(exchange=exchange, tradingsymbol=tradingsymbol,
+                                     transaction_type=txn, quantity=qty, product=product,
+                                     order_type="MARKET", last_price=ltp, tag=tag)
         if not res.ok:
             return 0, 0.0, res.message or "order refused", ""
         end = time.time() + FILL_TIMEOUT
         status = None
         while time.time() < end:
-            status = self.broker.order_status(res.order_id)
+            status = broker.order_status(res.order_id)
             if status.is_complete:
                 return (status.filled_quantity or qty,
                         status.average_price or res.avg_price or ltp, "filled", res.order_id)
@@ -250,9 +252,9 @@ class TradingEngine:
                 return (status.filled_quantity, status.average_price,
                         status.message or status.status.lower(), res.order_id)
             time.sleep(0.4)
-        self.broker.cancel_order(res.order_id)
+        broker.cancel_order(res.order_id)
         time.sleep(0.6)
-        status = self.broker.order_status(res.order_id)
+        status = broker.order_status(res.order_id)
         return (status.filled_quantity, status.average_price,
                 f"not filled within {int(FILL_TIMEOUT)} s, cancelled", res.order_id)
 
@@ -273,14 +275,30 @@ class TradingEngine:
                     f"(short by Rs.{need - have:,.0f})")
         return ""
 
-    def _close_qty(self, *, exchange, tradingsymbol, txn, qty, product, ltp, tag, tries=2) -> tuple:
+    def _exit_broker(self, obj):
+        """Where to send the closing orders for a trade: to the account it was
+        really opened in. A paper trade is closed on paper even if the agent is
+        now live (a real order would open a NEW real position). A live trade
+        can't be closed from paper mode: returns None, close it in Kite."""
+        opened = getattr(obj, "opened_mode", "") or "paper"   # older records were all paper
+        if opened == self.mode:
+            return self.broker
+        if opened == "paper":
+            if self._paper_broker is None:
+                from ..broker.paper_broker import PaperBroker
+                self._paper_broker = PaperBroker()
+            return self._paper_broker
+        return None
+
+    def _close_qty(self, *, exchange, tradingsymbol, txn, qty, product, ltp, tag, tries=2,
+                   broker=None) -> tuple:
         """Fill `qty` in up to `tries` attempts (a partial fill is retried for
         the rest). Returns (filled_qty, avg_price, message, last_order_id)."""
         done, cost, msg, oid = 0, 0.0, "", ""
         for _ in range(tries):
             q, px, msg, oid = self._fill_order(exchange=exchange, tradingsymbol=tradingsymbol,
                                                txn=txn, qty=qty - done, product=product,
-                                               ltp=ltp, tag=tag)
+                                               ltp=ltp, tag=tag, broker=broker)
             if q > 0:
                 cost += q * (px or ltp)
                 done += q
@@ -706,6 +724,7 @@ class TradingEngine:
                 leg.entry_order_id = oid
             st.status = StrategyStatus.ENTERED.value
             st.entered_on = self._ist_date()
+            st.opened_mode = self.mode
             st.message = ""
             st.compute_entry_cost()
             st.recompute_pnl()
@@ -743,6 +762,17 @@ class TradingEngine:
         """Close every leg, confirming each fill. Sold legs are bought back
         first: that removes the open-ended risk before the hedges are sold.
         The basket only counts as closed when every leg is confirmed closed."""
+        broker = self._exit_broker(st)
+        if broker is None:
+            with self._lock:
+                st.enabled = False
+                st.message = ("Opened in LIVE mode, but the agent is now in paper mode, so it can't "
+                              "close these real positions. Close them in Kite.")
+                st.touch()
+                self._log_event("RISK", f"'{st.name}': real legs still open in Zerodha; agent is in "
+                                        f"paper mode. Close them in Kite.")
+                self._persist_strategies()
+            return
         order = sorted(st.legs, key=lambda l: 0 if l.action == LegAction.SELL.value else 1)
         stuck = []
         for leg in order:
@@ -754,7 +784,7 @@ class TradingEngine:
                 ltp = leg.last_price
             done, avg, msg, oid = self._close_qty(
                 exchange=leg.exchange, tradingsymbol=leg.tradingsymbol, txn=rev,
-                qty=remaining, product=leg.product, ltp=ltp, tag=st.id)
+                qty=remaining, product=leg.product, ltp=ltp, tag=st.id, broker=broker)
             with self._lock:
                 if done > 0:
                     leg.exit_filled += done
@@ -1136,6 +1166,7 @@ class TradingEngine:
                 s.quantity = q
             s.status = Status.ENTERED.value
             s.entered_on = self._ist_date()
+            s.opened_mode = self.mode
             s.entry_order_id = oid
             s.avg_entry_price = round(avg or ltp, 4)
             s.message = ""
@@ -1299,6 +1330,17 @@ class TradingEngine:
         self._submit(s.id, lambda: self._exit_position_job(s, ltp, reason))
 
     def _exit_position_job(self, s: Setup, ltp: float, reason: str) -> None:
+        broker = self._exit_broker(s)
+        if broker is None:
+            with self._lock:
+                s.enabled = False
+                s.message = ("Opened in LIVE mode, but the agent is now in paper mode, so it can't "
+                             "close this real position. Close it in Kite.")
+                s.touch()
+                self._log_event("RISK", f"'{s.name}': real position still open in Zerodha; agent is "
+                                        f"in paper mode. Close it in Kite.", s)
+                self._persist()
+            return
         # If exits are resting on the exchange, pull them before a manual/market exit.
         if s.native_exits or s.sl_order_id or s.target_order_id:
             with self._lock:
@@ -1308,7 +1350,7 @@ class TradingEngine:
             ltp = s.last_price or ltp
         done, avg, msg, oid = self._close_qty(
             exchange=s.exchange, tradingsymbol=s.tradingsymbol, txn=txn, qty=s.quantity,
-            product=s.product, ltp=ltp, tag=s.id)
+            product=s.product, ltp=ltp, tag=s.id, broker=broker)
         with self._lock:
             if done < s.quantity:
                 s.quantity -= done            # what is still open, so a retry closes only that

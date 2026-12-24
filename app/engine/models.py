@@ -73,6 +73,7 @@ class Setup:
     max_loss: float = 0.0                 # Rs: close when P&L reaches -this
     source: str = ""                      # "watchlist" when created from the watchlist
     entered_on: str = ""                  # IST date the position was opened (carry-over square-off)
+    opened_mode: str = ""                 # "paper" | "live": where the position really is
     enabled: bool = True
 
     # ---- identity / runtime state ----

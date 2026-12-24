@@ -444,7 +444,7 @@ function render(state) {
       <td class="num">${s.stoploss || "—"}</td>
       <td class="num">${s.target || "—"}</td>
       <td class="num">${s.quantity}</td>
-      <td>${s.busy ? `<span class="badge busy">Placing order…</span>` : `<span class="badge ${s.status}">${statusLabel(s.status)}</span>`}${!s.busy && s.message && /incomplete|not filled|failed/i.test(s.message) ? `<div class="notice bad">${esc(s.message)}</div>` : ""}${s.exit_reason ? ` <small class="muted">${reasonLabel(s.exit_reason)}</small>` : ""}${s.native_exits ? ` <small class="muted" title="Stop-loss and target are resting on the exchange">on exchange</small>` : ""}</td>
+      <td>${s.busy ? `<span class="badge busy">Placing order…</span>` : `<span class="badge ${s.status}">${statusLabel(s.status)}</span>`}${!s.busy && s.message && /incomplete|not filled|failed/i.test(s.message) ? `<div class="notice bad">${esc(s.message)}</div>` : ""}${s.exit_reason ? ` <small class="muted">${reasonLabel(s.exit_reason)}</small>` : ""}${s.native_exits ? ` <small class="muted" title="Stop-loss and target are resting on the exchange">on exchange</small>` : ""}${openedTag(s)}${s.message && /Close it in Kite/.test(s.message) ? `<div class="notice bad">${esc(s.message)}</div>` : ""}</td>
       <td class="num pnl ${pnlClass(s.pnl)}">${money(s.pnl)}</td>
       <td>${toggleBtn} ${closeBtn} ${delBtn}</td>
     </tr>`;
@@ -527,7 +527,7 @@ function render(state) {
         <div class="muted">${esc(kindLabel(st.kind))}</div>
         <div class="st-status">${st.busy
           ? `<span class="badge busy">Placing orders…</span>`
-          : `<span class="badge ${st.status}">${statusLabel(st.status)}</span>${st.exit_reason ? ` <span class="muted">${reasonLabel(st.exit_reason)}</span>` : ""}`}</div>
+          : `<span class="badge ${st.status}">${statusLabel(st.status)}</span>${st.exit_reason ? ` <span class="muted">${reasonLabel(st.exit_reason)}</span>` : ""}`}${openedTag(st)}</div>${st.message && /Close them in Kite/.test(st.message) ? `<div class="notice bad">${esc(st.message)}</div>` : ""}
         ${!st.busy && st.message ? `<div class="notice ${st.status === "ERROR" || /incomplete|NOT|restarted/.test(st.message) ? "bad" : ""}">${esc(st.message)}</div>` : ""}
         <ul class="st-rules">${exitCell}</ul>
       </td>
@@ -1820,3 +1820,14 @@ document.addEventListener("focusout", (e) => {
   if (inp.value === inp.dataset.autofill) inp.value = "";
   delete inp.dataset.autofill;
 });
+
+
+// A trade opened in the other mode: a paper trade while the agent is live is
+// closed on paper (no real order); a live trade while in paper must be closed in Kite.
+function openedTag(t) {
+  const now = lastState && lastState.mode, was = t.opened_mode || (t.status === "ENTERED" ? "paper" : "");
+  if (!now || !was || was === now || t.status !== "ENTERED") return "";
+  return was === "paper"
+    ? ` <span class="badge opened-paper" title="Opened in paper mode, so it is closed on paper too: no real order is sent for it.">Paper trade</span>`
+    : ` <span class="badge opened-live" title="Opened in live mode: this is a real position in Zerodha.">Real position</span>`;
+}

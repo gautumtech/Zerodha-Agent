@@ -532,3 +532,5 @@ td .muted { font-size: 12px; }
   * { transition: none !important; }
 }
 .ist-hint { display: block; margin-top: 4px; font-size: 11.5px; font-weight: 400; color: var(--faint); }
+.badge.opened-paper { color: var(--dim); background: var(--raise); border: 1px dashed var(--rule); }
+.badge.opened-live { color: #fff; background: var(--loss); }

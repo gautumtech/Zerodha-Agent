@@ -114,6 +114,7 @@ class Strategy:
     # time schedule (IST, "HH:MM"; "" = disabled)
     entry_time: str = ""                    # enter only at/after this time of day
     square_off_time: str = ""
+    opened_mode: str = ""         # "paper" | "live": where the legs really are
     entered_on: str = ""          # IST date the basket was entered (carry-over square-off)               # force-close at/after this time of day
 
     # identity / runtime
